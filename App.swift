@@ -174,7 +174,7 @@ final class CameraViewController: UIViewController {
         session.commitConfiguration()
 
         if let connection = previewLayer.connection, connection.isVideoMirroringSupported {
-            connection.isVideoMirroring = isFront
+            connection.isVideoMirrored = isFront
         }
 
         if !session.isRunning {
