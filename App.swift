@@ -173,7 +173,7 @@ final class CameraViewController: UIViewController {
         }
         session.commitConfiguration()
 
-        if let connection = previewLayer.connection, connection.isVideoMirroringSupported {
+        if let connection = input.connections.first, connection.isVideoMirroringSupported {
             connection.isVideoMirrored = isFront
         }
 
