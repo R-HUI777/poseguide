@@ -1,0 +1,30 @@
+name: PoseGuide
+options:
+  deploymentTarget:
+    iOS: "15.0"
+  bundleIdPrefix: com.h
+settings:
+  SWIFT_VERSION: "5.9"
+  TARGETED_DEVICE_FAMILY: "1,2"
+  CODE_SIGNING_ALLOWED: NO
+  CODE_SIGNING_REQUIRED: NO
+  CODE_SIGN_IDENTITY: ""
+  DEVELOPMENT_TEAM: ""
+targets:
+  PoseGuide:
+    type: application
+    platform: iOS
+    sources:
+      - App.swift
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+      INFOPLIST_KEY_CFBundleDisplayName: "构图教练"
+      INFOPLIST_KEY_NSCameraUsageDescription: "需要使用相机进行实时构图引导"
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+      INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+      INFOPLIST_KEY_UIStatusBarHidden: YES
+      INFOPLIST_KEY_UISupportedInterfaceOrientations:
+        - UIInterfaceOrientationPortrait
+      PRODUCT_BUNDLE_IDENTIFIER: com.h.poseguide
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
