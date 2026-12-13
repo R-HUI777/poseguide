@@ -1,0 +1,23 @@
+name: Build TrollStore IPA
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+    - uses: actions/checkout@v4
+    - run: brew install xcodegen ldid
+    - run: xcodegen generate
+    - run: xcodebuild -project PoseGuide.xcodeproj -scheme PoseGuide -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$PWD/build/PoseGuide.xcarchive" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" archive
+    - run: |
+        APP="$PWD/build/PoseGuide.xcarchive/Products/Applications/PoseGuide.app"
+        test -d "$APP" || { echo "app not found"; exit 1; }
+        ldid -S "$APP/PoseGuide"
+        mkdir -p Payload && cp -R "$APP" Payload/PoseGuide.app
+        zip -qry PoseGuide-TrollStore.ipa Payload
+        unzip -t PoseGuide-TrollStore.ipa
+    - uses: actions/upload-artifact@v4
+      with:
+        name: IPA
+        path: PoseGuide-TrollStore.ipa
+        if-no-files-found: error
+        retention-days: 30
