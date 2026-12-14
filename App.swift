@@ -5,6 +5,33 @@ import Photos
 import Vision
 import CoreMotion
 
+// MARK: - 崩溃探针：只在点「打开相机」时安装，绝不在 App 启动时碰，避免干扰启动
+final class CrashProbe {
+    static let shared = CrashProbe()
+    private let key = "poseguide.crash.probe.v1"
+    private var installed = false
+
+    func install() {
+        guard !installed else { return }
+        installed = true
+        NSSetUncaughtExceptionHandler { ex in
+            let reason = ex.reason ?? "未知异常"
+            let stack = ex.callStackSymbols.prefix(8).joined(separator: "\n")
+            let defs = UserDefaults.standard
+            defs.set("\(reason)\n\(stack)", forKey: "poseguide.crash.probe.v1")
+            defs.synchronize()
+        }
+    }
+
+    func consume() -> String? {
+        let defs = UserDefaults.standard
+        let s = defs.string(forKey: key)
+        defs.removeObject(forKey: key)
+        defs.synchronize()
+        return s
+    }
+}
+
 // MARK: - App 入口（干净启动，与旧版一致：不在 init 里做任何自定义操作）
 
 @main
@@ -19,16 +46,30 @@ struct PoseGuideApp: App {
 /// 诊断首页：纯 SwiftUI，只验证 App 能否启动；点按钮才进相机
 struct DiagnosticView: View {
     @State private var showCamera = false
+    @State private var crashText: String? = nil
 
     var body: some View {
         ZStack {
             Color(red: 0.07, green: 0.07, blue: 0.09).ignoresSafeArea(.all)
             VStack(spacing: 18) {
                 Text("构图教练").font(.largeTitle).fontWeight(.bold).foregroundColor(.white)
-                Text("新版 v7 · 12/14").font(.caption).fontWeight(.bold).foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.34))
-                Text("启动成功 · 点下面按钮进相机").font(.subheadline).foregroundColor(.gray)
+                Text("新版 v8 · 12/14").font(.caption).fontWeight(.bold).foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.34))
+                Text("点按钮进相机 · 若闪退重开看红字").font(.subheadline).foregroundColor(.gray)
+
+                if let t = crashText {
+                    ScrollView {
+                        Text("上次闪退原因：\n\(t)")
+                            .font(.caption).foregroundColor(.red)
+                            .padding()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.white.opacity(0.08))
+                            .cornerRadius(10)
+                    }
+                    .frame(maxHeight: 240)
+                }
 
                 Button {
+                    CrashProbe.shared.install()
                     showCamera = true
                 } label: {
                     Text("打开相机")
@@ -43,6 +84,7 @@ struct DiagnosticView: View {
             }
             .padding()
         }
+        .onAppear { crashText = CrashProbe.shared.consume() }
     }
 }
 
@@ -100,15 +142,13 @@ final class CompositionOverlayView: UIView {
         contentMode = .redraw
     }
 
-    /// 归一化(左上原点) -> 视图坐标，走 previewLayer 换算；session 未就绪时安全回退
+    /// 归一化(左上原点) -> 视图坐标：纯数学映射，不依赖预览层的元数据坐标换算
+    /// （预览层坐标换算 API 在 session 未启动时会抛异常，是"一进相机就 SIGABRT"的高危点）
     private func viewPoint(_ n: CGPoint) -> CGPoint {
-        let fallback = CGPoint(x: n.x * bounds.width, y: n.y * bounds.height)
-        guard let layer = previewLayer else { return fallback }
-        let px = min(max(n.x, 0.001), 0.999)
-        let py = min(max(n.y, 0.001), 0.999)
-        let r = layer.layerRectConverted(fromMetadataOutputRect: CGRect(x: px, y: py, width: 0.0005, height: 0.0005))
-        guard r.width > 0, r.height > 0 else { return fallback }
-        return r.origin
+        let w = bounds.width, h = bounds.height
+        let x = min(max(n.x, 0), 1) * w
+        let y = min(max(n.y, 0), 1) * h
+        return CGPoint(x: x, y: y)
     }
 
     override func draw(_ rect: CGRect) {
@@ -117,9 +157,7 @@ final class CompositionOverlayView: UIView {
         let w = bounds.width, h = bounds.height
         guard w > 1, h > 1 else { return }
 
-        let tl = viewPoint(CGPoint(x: 0, y: 0))
-        let br = viewPoint(CGPoint(x: 1, y: 1))
-        let frameRect = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+        let frameRect = bounds
 
         guard aiOn else { return }
 
@@ -349,8 +387,6 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let videoQueue = DispatchQueue(label: "com.h.goutu.video")
     private let photoOutput = AVCapturePhotoOutput()
     private let videoOutput = AVCaptureVideoDataOutput()
-    private lazy var poseRequest = VNDetectHumanBodyPoseRequest()
-    private lazy var saliencyRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
     private lazy var motionManager = CMMotionManager()
     private var previewLayer: AVCaptureVideoPreviewLayer!
     private var currentInput: AVCaptureDeviceInput?
@@ -767,9 +803,10 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
 
     // 照片/通用：显著性主体
     private func detectPhoto(_ sb: CMSampleBuffer) {
+        let request = VNGenerateObjectnessBasedSaliencyImageRequest()
         let handler = VNImageRequestHandler(cmSampleBuffer: sb, options: [:])
-        do { try handler.perform([saliencyRequest]) } catch { return }
-        guard let obs = saliencyRequest.results?.first as? VNSaliencyImageObservation,
+        do { try handler.perform([request]) } catch { return }
+        guard let obs = request.results?.first as? VNSaliencyImageObservation,
               let obj = obs.salientObjects?.first else {
             publish(makeResult(subject: CGPoint(x: 0.5, y: 0.5), hasSubject: false, extraGood: false))
             return
@@ -784,9 +821,10 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
 
     // 人像：Vision 姿态，圈套在髋中心
     private func detectPortrait(_ sb: CMSampleBuffer) {
+        let request = VNDetectHumanBodyPoseRequest()
         let handler = VNImageRequestHandler(cmSampleBuffer: sb, options: [:])
-        do { try handler.perform([poseRequest]) } catch { return }
-        guard let obs = poseRequest.results?.first as? VNHumanBodyPoseObservation,
+        do { try handler.perform([request]) } catch { return }
+        guard let obs = request.results?.first as? VNHumanBodyPoseObservation,
               let dict = try? obs.recognizedPoints(.all) else {
             publish(makeResult(subject: CGPoint(x: 0.5, y: 0.5), hasSubject: false, extraGood: false))
             return
