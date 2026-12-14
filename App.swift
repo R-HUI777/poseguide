@@ -4,11 +4,56 @@ import AVFoundation
 import Photos
 import Vision
 import CoreMotion
+import Foundation
+
+// MARK: - 崩溃自诊断：崩溃原因落盘，下次启动红字显示，便于一次性定位
+final class CrashLogger {
+    static let shared = CrashLogger()
+    private let fileURL: URL
+    private let defaultsKey = "poseguide.last.crash"
+
+    private init() {
+        let dirs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+        fileURL = (dirs.first ?? URL(fileURLWithPath: NSTemporaryDirectory()))
+            .appendingPathComponent("last_crash.txt", isDirectory: false)
+    }
+
+    func install() {
+        NSSetUncaughtExceptionHandler { ex in
+            let reason = ex.reason ?? "未知异常"
+            let top = ex.callStackSymbols.prefix(10).joined(separator: "\n")
+            CrashLogger.shared.write("原因: \(reason)\n调用栈:\n\(top)")
+        }
+        signal(SIGABRT) { _ in CrashLogger.shared.write("SIGABRT（异常终止）") }
+        signal(SIGSEGV) { _ in CrashLogger.shared.write("SIGSEGV（内存访问错误）") }
+        signal(SIGILL)  { _ in CrashLogger.shared.write("SIGILL（非法指令，可能是设备不支持的 API）") }
+    }
+
+    fileprivate func write(_ text: String) {
+        try? text.write(to: fileURL, atomically: true, encoding: .utf8)
+        UserDefaults.standard.set(String(text.prefix(240)), forKey: defaultsKey)
+    }
+
+    func consume() -> String? {
+        var msg: String?
+        if let s = try? String(contentsOf: fileURL, encoding: .utf8), !s.isEmpty {
+            msg = s
+        } else if let s = UserDefaults.standard.string(forKey: defaultsKey) {
+            msg = s
+        }
+        try? FileManager.default.removeItem(at: fileURL)
+        UserDefaults.standard.removeObject(forKey: defaultsKey)
+        return msg
+    }
+}
 
 // MARK: - App 入口
 
 @main
 struct PoseGuideApp: App {
+    init() {
+        CrashLogger.shared.install()
+    }
     var body: some Scene {
         WindowGroup {
             CameraView().ignoresSafeArea()
@@ -70,12 +115,14 @@ final class CompositionOverlayView: UIView {
         contentMode = .redraw
     }
 
-    /// 归一化(左上原点) -> 视图坐标，走 previewLayer 换算自动处理取景框裁切
+    /// 归一化(左上原点) -> 视图坐标，走 previewLayer 换算；session 未就绪时安全回退
     private func viewPoint(_ n: CGPoint) -> CGPoint {
-        guard let layer = previewLayer else {
-            return CGPoint(x: n.x * bounds.width, y: n.y * bounds.height)
-        }
-        let r = layer.layerRectConverted(fromMetadataOutputRect: CGRect(x: n.x, y: n.y, width: 0.001, height: 0.001))
+        let fallback = CGPoint(x: n.x * bounds.width, y: n.y * bounds.height)
+        guard let layer = previewLayer else { return fallback }
+        let px = min(max(n.x, 0.001), 0.999)
+        let py = min(max(n.y, 0.001), 0.999)
+        let r = layer.layerRectConverted(fromMetadataOutputRect: CGRect(x: px, y: py, width: 0.0005, height: 0.0005))
+        guard r.width > 0, r.height > 0 else { return fallback }
         return r.origin
     }
 
@@ -218,6 +265,7 @@ private func renderOutput(_ image: UIImage, ratio: OutputRatio, watermark: Bool)
     var img = image
     if let r = ratio.value {
         let w = img.size.width, h = img.size.height
+        guard w > 0, h > 0 else { return img }
         var nw = w, nh = h
         if w / h > r { nw = h * r } else { nh = w / r }
         let x = (w - nw) / 2, y = (h - nh) / 2
@@ -316,9 +364,9 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let videoQueue = DispatchQueue(label: "com.h.goutu.video")
     private let photoOutput = AVCapturePhotoOutput()
     private let videoOutput = AVCaptureVideoDataOutput()
-    private let poseRequest = VNDetectHumanBodyPoseRequest()
-    private let saliencyRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
-    private let motionManager = CMMotionManager()
+    private lazy var poseRequest = VNDetectHumanBodyPoseRequest()
+    private lazy var saliencyRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
+    private lazy var motionManager = CMMotionManager()
     private var previewLayer: AVCaptureVideoPreviewLayer!
     private var currentInput: AVCaptureDeviceInput?
     private var isConfigured = false
@@ -338,6 +386,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let titleLabel = UILabel()
     private let descLabel = UILabel()
     private let hintLabel = UILabel()
+    private let crashBanner = UILabel()
 
     private let aiButton = UIButton(type: .system)
     private let modeButton = UIButton(type: .system)
@@ -356,13 +405,15 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         setupPreview()
         setupUI()
         observeLife()
-        startMotion()
-        requestCamera()
+        // 相机请求延后一帧，避免在视图尚未完成布局时访问硬件
+        DispatchQueue.main.async { [weak self] in self?.requestCamera() }
+        // 陀螺仪延后启动，且完全隔离，失败不影响取景
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.startMotion() }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        previewLayer.frame = view.bounds
+        previewLayer?.frame = view.bounds
         overlayView.frame = view.bounds
         shutterButton.layer.cornerRadius = shutterButton.bounds.width / 2
     }
@@ -370,7 +421,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         stopSession()
-        motionManager.stopDeviceMotionUpdates()
+        if motionManager.isDeviceMotionActive { motionManager.stopDeviceMotionUpdates() }
     }
 
     private func setupPreview() {
@@ -426,11 +477,6 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         aiButton.setTitle("✦ 人像构图", for: .normal)
         modeButton.setTitle("👤 人像", for: .normal)
         flipButton.setTitle("🔄 翻转", for: .normal)
-        [aiButton, modeButton, flipButton].forEach { chip($0, active: false) }
-
-        aiButton.addTarget(self, action: #selector(toggleAI), for: .touchUpInside)
-        modeButton.addTarget(self, action: #selector(toggleMode), for: .touchUpInside)
-        flipButton.addTarget(self, action: #selector(flip), for: .touchUpInside)
 
         shutterButton.backgroundColor = .white
         shutterButton.layer.borderWidth = 5
@@ -439,15 +485,9 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         shutterButton.addTarget(self, action: #selector(shutterUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
         shutterButton.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
 
-        tutorialCard.translatesAutoresizingMaskIntoConstraints = false
-        stepLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        descLabel.translatesAutoresizingMaskIntoConstraints = false
-        hintLabel.translatesAutoresizingMaskIntoConstraints = false
-        aiButton.translatesAutoresizingMaskIntoConstraints = false
-        modeButton.translatesAutoresizingMaskIntoConstraints = false
-        flipButton.translatesAutoresizingMaskIntoConstraints = false
-        shutterButton.translatesAutoresizingMaskIntoConstraints = false
+        let allViews: [UIView] = [tutorialCard, stepLabel, titleLabel, descLabel, hintLabel,
+                                  aiButton, modeButton, flipButton, shutterButton]
+        allViews.forEach { $0.translatesAutoresizingMaskIntoConstraints = false }
 
         NSLayoutConstraint.activate([
             tutorialCard.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
@@ -478,27 +518,62 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             flipButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
             flipButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -40),
             flipButton.widthAnchor.constraint(equalToConstant: 84),
+            flipButton.heightAnchor.constraint(equalToConstant: 40),
 
             modeButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             modeButton.bottomAnchor.constraint(equalTo: shutterButton.topAnchor, constant: -18),
             modeButton.widthAnchor.constraint(equalToConstant: 90),
+            modeButton.heightAnchor.constraint(equalToConstant: 40),
 
             aiButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
             aiButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -40),
-            aiButton.widthAnchor.constraint(equalToConstant: 108)
+            aiButton.widthAnchor.constraint(equalToConstant: 108),
+            aiButton.heightAnchor.constraint(equalToConstant: 40)
         ])
+
+        // 三个 chip 的样式（约束已在上方统一激活，避免自动布局冲突）
+        chip(aiButton, active: false)
+        chip(modeButton, active: false)
+        chip(flipButton, active: false)
+
+        aiButton.addTarget(self, action: #selector(toggleAI), for: .touchUpInside)
+        modeButton.addTarget(self, action: #selector(toggleMode), for: .touchUpInside)
+        flipButton.addTarget(self, action: #selector(flip), for: .touchUpInside)
 
         refreshChips()
         refreshTutorial()
         overlayView.aiOn = aiActive
+
+        showCrashBannerIfNeeded()
     }
+
+    /// 若上次崩溃过，红字显示原因，用户截图即可定位
+    private func showCrashBannerIfNeeded() {
+        guard let crash = CrashLogger.shared.consume() else { return }
+        crashBanner.translatesAutoresizingMaskIntoConstraints = false
+        crashBanner.numberOfLines = 0
+        crashBanner.backgroundColor = UIColor(red: 0.85, green: 0.12, blue: 0.12, alpha: 0.92)
+        crashBanner.textColor = .white
+        crashBanner.font = UIFont.systemFont(ofSize: 11, weight: .medium)
+        crashBanner.textAlignment = .left
+        crashBanner.text = "⚠️ 上次闪退原因（点此关闭，截图发我）\n" + String(crash.prefix(500))
+        crashBanner.isUserInteractionEnabled = true
+        crashBanner.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(hideCrashBanner)))
+        view.addSubview(crashBanner)
+        NSLayoutConstraint.activate([
+            crashBanner.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            crashBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            crashBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12)
+        ])
+    }
+    @objc private func hideCrashBanner() { crashBanner.removeFromSuperview() }
 
     private func chip(_ b: UIButton, active: Bool) {
         b.backgroundColor = active ? pink.withAlphaComponent(0.92) : UIColor.black.withAlphaComponent(0.5)
         b.setTitleColor(active ? .black : .white, for: .normal)
         b.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
         b.layer.cornerRadius = 19
-        b.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        b.clipsToBounds = true
     }
 
     private func refreshChips() {
@@ -508,6 +583,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         modeButton.backgroundColor = UIColor.black.withAlphaComponent(0.5)
         let names = ["📷 照片", "👤 人像", "🏞 风景"]
         modeButton.setTitle(names[sceneMode.rawValue], for: .normal)
+        flipButton.backgroundColor = UIColor.black.withAlphaComponent(0.5)
     }
 
     // MARK: 交互
@@ -611,7 +687,9 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             if !self.isConfigured {
                 if self.session.canAddOutput(self.photoOutput) {
                     self.session.addOutput(self.photoOutput)
-                    self.photoOutput.maxPhotoQualityPrioritization = .balanced
+                    if #available(iOS 13.0, *) {
+                        self.photoOutput.maxPhotoQualityPrioritization = .balanced
+                    }
                 }
                 if self.session.canAddOutput(self.videoOutput) {
                     self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
@@ -671,7 +749,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             guard let self = self else { return }
             self.overlayView.result = r
             self.overlayView.setNeedsDisplay()
-            self.stepLabel.text = String(format: "%@ %d/4", self.stepName(), r.step)
+            self.stepLabel.text = "\(self.stepName()) \(r.step)/4"
             self.stepLabel.textColor = r.ready ? self.green : self.pink
             self.titleLabel.text = r.title
             self.descLabel.text = r.desc
