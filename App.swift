@@ -2,15 +2,15 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import Photos
+import Vision
 
-// MARK: - App
+// MARK: - App 入口
 
 @main
 struct PoseGuideApp: App {
     var body: some Scene {
         WindowGroup {
-            CameraView()
-                .ignoresSafeArea()
+            CameraView().ignoresSafeArea()
         }
     }
 }
@@ -23,107 +23,455 @@ struct CameraView: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - 构图辅助层（三分线跟随真实成像画幅）
+// MARK: - 数据模型
+
+/// 场景模式
+enum SceneMode: Int {
+    case portrait = 0   // 人像
+    case scene = 1      // 风景
+    case object = 2     // 物品
+}
+
+/// 引导线模式
+enum GuideLine: Int {
+    case thirds = 0
+    case spiral = 1
+    case symmetry = 2
+}
+
+/// 一帧姿态快照：key=Vision关节名，value=归一化坐标(左上原点, x右y下, 0~1)
+struct PoseSnapshot {
+    var valid = false
+    var joints: [VNHumanBodyPoseObservation.JointName: CGPoint] = [:]
+}
+
+/// 构图判断结果
+struct GuideResult {
+    var line1 = ""          // 主提示（左右/地平线/主体）
+    var line2 = ""          // 次提示（距离/曝光/背景）
+    var line3 = ""          // 机位/摆平/补充
+    var line1Good = false
+    var line2Good = false
+    var line3Good = false
+    var score: Int? = nil   // 人像模式的评分，其它模式为 nil
+    var allGood = false
+    var subject: CGPoint = CGPoint(x: 0.5, y: 0.5)  // 主体中心(归一化)
+    var target: CGPoint = CGPoint(x: 0.5, y: 0.5)   // 目标位(归一化)
+}
+
+// MARK: - 骨架连线 (COCO 17 点)
+
+private let BONES: [(VNHumanBodyPoseObservation.JointName, VNHumanBodyPoseObservation.JointName)] = [
+    (.nose, .leftEye), (.nose, .rightEye), (.leftEye, .leftEar), (.rightEye, .rightEar),
+    (.leftShoulder, .rightShoulder),
+    (.leftShoulder, .leftElbow), (.leftElbow, .leftWrist),
+    (.rightShoulder, .rightElbow), (.rightElbow, .rightWrist),
+    (.leftShoulder, .leftHip), (.rightShoulder, .rightHip), (.leftHip, .rightHip),
+    (.leftHip, .leftKnee), (.leftKnee, .leftAnkle),
+    (.rightHip, .rightKnee), (.rightKnee, .rightAnkle)
+]
+
+/// 姿势模板：COCO 17 点归一化坐标(左上原点)。nil=关闭
+private let POSES: [[CGPoint]?] = [
+    nil,
+    // 自然站
+    [
+        CGPoint(x: 0.50, y: 0.18), CGPoint(x: 0.48, y: 0.16), CGPoint(x: 0.52, y: 0.16),
+        CGPoint(x: 0.46, y: 0.17), CGPoint(x: 0.54, y: 0.17),
+        CGPoint(x: 0.43, y: 0.30), CGPoint(x: 0.57, y: 0.30),
+        CGPoint(x: 0.40, y: 0.42), CGPoint(x: 0.60, y: 0.42),
+        CGPoint(x: 0.38, y: 0.53), CGPoint(x: 0.62, y: 0.53),
+        CGPoint(x: 0.46, y: 0.55), CGPoint(x: 0.54, y: 0.55),
+        CGPoint(x: 0.46, y: 0.72), CGPoint(x: 0.54, y: 0.72),
+        CGPoint(x: 0.45, y: 0.90), CGPoint(x: 0.55, y: 0.90)
+    ],
+    // 叉腰
+    [
+        CGPoint(x: 0.50, y: 0.18), CGPoint(x: 0.48, y: 0.16), CGPoint(x: 0.52, y: 0.16),
+        CGPoint(x: 0.46, y: 0.17), CGPoint(x: 0.54, y: 0.17),
+        CGPoint(x: 0.43, y: 0.30), CGPoint(x: 0.57, y: 0.30),
+        CGPoint(x: 0.34, y: 0.42), CGPoint(x: 0.66, y: 0.42),
+        CGPoint(x: 0.46, y: 0.55), CGPoint(x: 0.54, y: 0.55),
+        CGPoint(x: 0.46, y: 0.55), CGPoint(x: 0.54, y: 0.55),
+        CGPoint(x: 0.46, y: 0.72), CGPoint(x: 0.54, y: 0.72),
+        CGPoint(x: 0.45, y: 0.90), CGPoint(x: 0.55, y: 0.90)
+    ],
+    // 举手
+    [
+        CGPoint(x: 0.50, y: 0.18), CGPoint(x: 0.48, y: 0.16), CGPoint(x: 0.52, y: 0.16),
+        CGPoint(x: 0.46, y: 0.17), CGPoint(x: 0.54, y: 0.17),
+        CGPoint(x: 0.43, y: 0.30), CGPoint(x: 0.57, y: 0.30),
+        CGPoint(x: 0.40, y: 0.42), CGPoint(x: 0.70, y: 0.30),
+        CGPoint(x: 0.38, y: 0.53), CGPoint(x: 0.75, y: 0.14),
+        CGPoint(x: 0.46, y: 0.55), CGPoint(x: 0.54, y: 0.55),
+        CGPoint(x: 0.46, y: 0.72), CGPoint(x: 0.54, y: 0.72),
+        CGPoint(x: 0.45, y: 0.90), CGPoint(x: 0.55, y: 0.90)
+    ]
+]
+private let POSE_NAMES = ["关", "自然站", "叉腰", "举手"]
+
+/// 模板骨架连线（索引对应 POSES 的 17 点顺序）
+private let POSE_BONES: [(Int, Int)] = [
+    (0,1),(0,2),(1,3),(2,4),
+    (5,6),
+    (5,7),(7,9),(6,8),(8,10),
+    (5,11),(6,12),(11,12),
+    (11,13),(13,15),(12,14),(14,16)
+]
+
+// MARK: - 构图引导绘制层
 
 final class CompositionOverlayView: UIView {
+    weak var previewLayer: AVCaptureVideoPreviewLayer?
 
-    /// 相机实际成像区域在视图坐标系中的矩形（由预览层换算得出）
-    var frameRect: CGRect = .zero {
-        didSet {
-            if oldValue != frameRect { setNeedsDisplay() }
-        }
-    }
-
-    var showsGrid: Bool = true {
-        didSet { setNeedsDisplay() }
-    }
+    var sceneMode: SceneMode = .portrait
+    var guideLine: GuideLine = .thirds
+    var aiOn = false
+    var pose = PoseSnapshot()
+    var result = GuideResult()
+    var poseTemplate: Int = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        commonInit()
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        commonInit()
+    }
+    private func commonInit() {
         backgroundColor = .clear
         isOpaque = false
         isUserInteractionEnabled = false
         contentMode = .redraw
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+    /// 归一化坐标(左上原点) -> 视图坐标（走 previewLayer 换算，自动处理 videoGravity 裁切）
+    private func viewPoint(_ n: CGPoint) -> CGPoint {
+        guard let layer = previewLayer else {
+            return CGPoint(x: n.x * bounds.width, y: n.y * bounds.height)
+        }
+        let r = layer.layerRectConverted(fromMetadataOutputRect: CGRect(x: n.x, y: n.y, width: 0.001, height: 0.001))
+        return r.origin
     }
 
     override func draw(_ rect: CGRect) {
-        guard let context = UIGraphicsGetCurrentContext(),
-              frameRect.width > 1, frameRect.height > 1 else { return }
-        context.clear(bounds)
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        ctx.clear(bounds)
+        let w = bounds.width, h = bounds.height
+        guard w > 1, h > 1 else { return }
 
-        // 画幅之外的区域压暗，明确"拍到的范围"
+        // 成像画幅矩形（归一化 0..1 的四角映射到视图）
+        let tl = viewPoint(CGPoint(x: 0, y: 0))
+        let br = viewPoint(CGPoint(x: 1, y: 1))
+        let frameRect = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+
+        // 未开 AI：只显示三分线网格（尊重用户开关）
+        if !aiOn {
+            drawThirds(ctx, frameRect)
+            return
+        }
+
+        // 画幅外压暗，明确"拍到的范围"
         let dim = UIBezierPath(rect: bounds)
         dim.append(UIBezierPath(rect: frameRect))
         dim.usesEvenOddFillRule = true
-        UIColor.black.withAlphaComponent(0.45).setFill()
+        UIColor.black.withAlphaComponent(0.40).setFill()
         dim.fill()
 
-        // 画幅边框
-        let border = UIBezierPath(rect: frameRect.insetBy(dx: 0.5, dy: 0.5))
-        UIColor.white.withAlphaComponent(0.85).setStroke()
-        border.lineWidth = 1
-        border.stroke()
-
-        guard showsGrid else { return }
-
-        // 三分线
-        let thirds = UIBezierPath()
-        for i in 1..<3 {
-            let x = frameRect.minX + frameRect.width * CGFloat(i) / 3
-            thirds.move(to: CGPoint(x: x, y: frameRect.minY))
-            thirds.addLine(to: CGPoint(x: x, y: frameRect.maxY))
-
-            let y = frameRect.minY + frameRect.height * CGFloat(i) / 3
-            thirds.move(to: CGPoint(x: frameRect.minX, y: y))
-            thirds.addLine(to: CGPoint(x: frameRect.maxX, y: y))
+        // 引导线
+        switch guideLine {
+        case .thirds: drawThirds(ctx, frameRect)
+        case .spiral: drawSpiral(ctx, frameRect)
+        case .symmetry: drawSymmetry(ctx, frameRect)
         }
-        UIColor.white.withAlphaComponent(0.7).setStroke()
-        thirds.lineWidth = 1
-        thirds.setLineDash([6, 5], count: 2, phase: 0)
-        thirds.stroke()
 
-        // 四个交叉点
-        UIColor.white.withAlphaComponent(0.95).setFill()
+        if sceneMode == .portrait {
+            drawPortrait(ctx, frameRect)
+        } else if sceneMode == .scene {
+            drawScene(ctx, frameRect)
+        } else {
+            drawObject(ctx, frameRect)
+        }
+    }
+
+    // MARK: 引导线
+
+    private func drawThirds(_ ctx: CGContext, _ r: CGRect) {
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.55).cgColor)
+        ctx.setLineWidth(1)
+        ctx.setLineDash([6, 5], count: 2, phase: 0)
+        let p = UIBezierPath()
         for i in 1...2 {
-            for j in 1...2 {
-                let point = CGPoint(
-                    x: frameRect.minX + frameRect.width * CGFloat(i) / 3,
-                    y: frameRect.minY + frameRect.height * CGFloat(j) / 3
-                )
-                UIBezierPath(ovalIn: CGRect(x: point.x - 2, y: point.y - 2, width: 4, height: 4)).fill()
+            let x = r.minX + r.width * CGFloat(i) / 3
+            p.move(to: CGPoint(x: x, y: r.minY)); p.addLine(to: CGPoint(x: x, y: r.maxY))
+            let y = r.minY + r.height * CGFloat(i) / 3
+            p.move(to: CGPoint(x: r.minX, y: y)); p.addLine(to: CGPoint(x: r.maxX, y: y))
+        }
+        ctx.addPath(p.cgPath); ctx.strokePath()
+        ctx.setLineDash([], count: 0, phase: 0)
+    }
+
+    private func drawSpiral(_ ctx: CGContext, _ r: CGRect) {
+        let phi: CGFloat = (1 + sqrt(5)) / 2
+        let b: CGFloat = log(phi) / (CGFloat.pi / 2)
+        let cx = r.midX, cy = r.midY
+        let a = max(r.width, r.height) * 0.02
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.5).cgColor)
+        ctx.setLineWidth(1.5)
+        let p = UIBezierPath()
+        var first = true
+        var t = -CGFloat.pi * 3
+        while t <= CGFloat.pi * 3 {
+            let rad = a * exp(b * t)
+            let x = cx + rad * cos(t), y = cy + rad * sin(t)
+            if x < r.minX - 20 || x > r.maxX + 20 || y < r.minY - 20 || y > r.maxY + 20 {
+                first = true; t += 0.04; continue
+            }
+            if first { p.move(to: CGPoint(x: x, y: y)); first = false }
+            else { p.addLine(to: CGPoint(x: x, y: y)) }
+            t += 0.04
+        }
+        ctx.addPath(p.cgPath); ctx.strokePath()
+        for fx in [0.382, 0.618] {
+            for fy in [0.382, 0.618] {
+                let px = r.minX + r.width * CGFloat(fx)
+                let py = r.minY + r.height * CGFloat(fy)
+                ctx.addArc(center: CGPoint(x: px, y: py), radius: 4, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
+                ctx.strokePath()
             }
         }
+    }
+
+    private func drawSymmetry(_ ctx: CGContext, _ r: CGRect) {
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.6).cgColor)
+        ctx.setLineWidth(1.5)
+        let p = UIBezierPath()
+        p.move(to: CGPoint(x: r.midX, y: r.minY)); p.addLine(to: CGPoint(x: r.midX, y: r.maxY))
+        p.move(to: CGPoint(x: r.minX, y: r.midY)); p.addLine(to: CGPoint(x: r.maxX, y: r.midY))
+        ctx.addPath(p.cgPath); ctx.strokePath()
+        ctx.addArc(center: CGPoint(x: r.midX, y: r.midY), radius: 6, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
+        ctx.strokePath()
+    }
+
+    // MARK: 人像：姿势影子 + 骨架 + 箭头 + 到位框
+
+    private func drawPortrait(_ ctx: CGContext, _ r: CGRect) {
+        // 姿势模板影子
+        if poseTemplate > 0 && poseTemplate < POSES.count, let kps = POSES[poseTemplate] {
+            ctx.saveGState()
+            ctx.setAlpha(0.55)
+            ctx.setStrokeColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
+            ctx.setLineWidth(4)
+            ctx.setLineDash([9, 7], count: 2, phase: 0)
+            let path = UIBezierPath()
+            for (a, b) in POSE_BONES {
+                let pa = viewPoint(kps[a]), pb = viewPoint(kps[b])
+                path.move(to: pa); path.addLine(to: pb)
+            }
+            ctx.addPath(path.cgPath); ctx.strokePath()
+            ctx.setLineDash([], count: 0, phase: 0)
+            ctx.restoreGState()
+        }
+
+        guard pose.valid else {
+            drawTarget(ctx, result.target, locked: false)
+            return
+        }
+
+        // 实时骨架
+        ctx.setLineWidth(3)
+        ctx.setStrokeColor(UIColor(red: 0.31, green: 0.78, blue: 0.98, alpha: 1).cgColor)
+        let bones = UIBezierPath()
+        for (a, b) in BONES {
+            guard let pa = pose.joints[a], let pb = pose.joints[b] else { continue }
+            bones.move(to: viewPoint(pa)); bones.addLine(to: viewPoint(pb))
+        }
+        ctx.addPath(bones.cgPath); ctx.strokePath()
+        ctx.setFillColor(UIColor(red: 1.0, green: 0.52, blue: 0.38, alpha: 1).cgColor)
+        for (_, pt) in pose.joints {
+            let v = viewPoint(pt)
+            ctx.fillEllipse(in: CGRect(x: v.x - 3, y: v.y - 3, width: 6, height: 6))
+        }
+
+        // 主体中心 -> 画面中心：箭头 + 到位锁定框
+        let s = viewPoint(result.subject)
+        let t = viewPoint(result.target)
+        if !result.allGood {
+            drawArrow(ctx, from: s, to: t)
+        }
+        drawTarget(ctx, result.target, locked: result.allGood)
+    }
+
+    // MARK: 风景：目标三分线 + 到位反馈
+    private func drawScene(_ ctx: CGContext, _ r: CGRect) {
+        let ty = r.minY + r.height / 3
+        ctx.setLineWidth(result.allGood ? 3 : 2)
+        ctx.setStrokeColor((result.allGood ? UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1) : UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 0.6)).cgColor)
+        ctx.setLineDash(result.allGood ? [] : [6, 7], count: result.allGood ? 0 : 2, phase: 0)
+        ctx.move(to: CGPoint(x: r.minX, y: ty)); ctx.addLine(to: CGPoint(x: r.maxX, y: ty)); ctx.strokePath()
+        ctx.setLineDash([], count: 0, phase: 0)
+    }
+
+    // MARK: 物品：中心主体框
+    private func drawObject(_ ctx: CGContext, _ r: CGRect) {
+        let t = viewPoint(result.target)
+        let side = min(r.width, r.height) * 0.46
+        let box = CGRect(x: t.x - side/2, y: t.y - side/2, width: side, height: side)
+        ctx.setLineWidth(result.allGood ? 3 : 2)
+        ctx.setStrokeColor((result.allGood ? UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1) : UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1)).cgColor)
+        ctx.setLineDash(result.allGood ? [] : [10, 7], count: result.allGood ? 0 : 2, phase: 0)
+        ctx.addRect(box); ctx.strokePath()
+        ctx.setLineDash([], count: 0, phase: 0)
+    }
+
+    // MARK: 通用绘制
+
+    private func drawArrow(_ ctx: CGContext, from: CGPoint, to: CGPoint) {
+        let dx = to.x - from.x, dy = to.y - from.y
+        let dist = sqrt(dx*dx + dy*dy)
+        if dist < 24 { return }
+        let ux = dx / dist, uy = dy / dist
+        let gap = min(dist * 0.28, 46)
+        let sx = from.x + ux * gap, sy = from.y + uy * gap
+        let ex = to.x - ux * 26, ey = to.y - uy * 26
+        ctx.setStrokeColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
+        ctx.setFillColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
+        ctx.setLineWidth(3); ctx.setLineCap(.round)
+        ctx.setLineDash([9, 7], count: 2, phase: 0)
+        ctx.move(to: CGPoint(x: sx, y: sy)); ctx.addLine(to: CGPoint(x: ex, y: ey)); ctx.strokePath()
+        ctx.setLineDash([], count: 0, phase: 0)
+        let ah: CGFloat = max(13, min(24, bounds.width * 0.022))
+        let ang = atan2(ey - sy, ex - sx)
+        let p = UIBezierPath()
+        p.move(to: CGPoint(x: ex, y: ey))
+        p.addLine(to: CGPoint(x: ex - ah*cos(ang-0.5), y: ey - ah*sin(ang-0.5)))
+        p.addLine(to: CGPoint(x: ex - ah*cos(ang+0.5), y: ey - ah*sin(ang+0.5)))
+        p.closePath(); ctx.addPath(p.cgPath); ctx.fillPath()
+    }
+
+    private func drawTarget(_ ctx: CGContext, _ norm: CGPoint, locked: Bool) {
+        let c = viewPoint(norm)
+        let radius: CGFloat = max(24, min(42, bounds.width * 0.036))
+        ctx.setLineWidth(3)
+        if locked {
+            ctx.setStrokeColor(UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1).cgColor)
+            ctx.setLineDash([], count: 0, phase: 0)
+            ctx.addArc(center: c, radius: radius, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
+            ctx.strokePath()
+            let p = UIBezierPath()
+            p.move(to: CGPoint(x: c.x - radius*0.46, y: c.y))
+            p.addLine(to: CGPoint(x: c.x - radius*0.08, y: c.y + radius*0.42))
+            p.addLine(to: CGPoint(x: c.x + radius*0.52, y: c.y - radius*0.44))
+            ctx.addPath(p.cgPath); ctx.strokePath()
+        } else {
+            ctx.setStrokeColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
+            ctx.setLineDash([7, 6], count: 2, phase: 0)
+            ctx.addArc(center: c, radius: radius, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
+            ctx.strokePath()
+            ctx.setLineDash([], count: 0, phase: 0)
+            let p = UIBezierPath()
+            p.move(to: CGPoint(x: c.x - radius*0.34, y: c.y)); p.addLine(to: CGPoint(x: c.x + radius*0.34, y: c.y))
+            p.move(to: CGPoint(x: c.x, y: c.y - radius*0.34)); p.addLine(to: CGPoint(x: c.x, y: c.y + radius*0.34))
+            ctx.addPath(p.cgPath); ctx.strokePath()
+        }
+    }
+}
+
+// MARK: - 美学评分表盘
+
+final class ScoreRingView: UIView {
+    var score: Int? = nil {
+        didSet { setNeedsDisplay() }
+    }
+    override init(frame: CGRect) {
+        super.init(frame: frame); commonInit()
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder); commonInit()
+    }
+    private func commonInit() {
+        backgroundColor = UIColor.black.withAlphaComponent(0.5)
+        layer.cornerRadius = 12
+        isOpaque = false
+    }
+    override func draw(_ rect: CGRect) {
+        guard let s = score, let ctx = UIGraphicsGetCurrentContext() else { return }
+        let cx = rect.width / 2, cy = rect.height * 0.42
+        let radius = min(rect.width, rect.height) * 0.32
+        ctx.setLineWidth(6)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.15).cgColor)
+        ctx.addArc(center: CGPoint(x: cx, y: cy), radius: radius, startAngle: -CGFloat.pi/2, endAngle: CGFloat.pi*3/2, clockwise: false)
+        ctx.strokePath()
+
+        let color: UIColor
+        let label: String
+        if s >= 85 { color = UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1); label = "优秀" }
+        else if s >= 70 { color = UIColor(red: 0.62, green: 0.88, blue: 0.42, alpha: 1); label = "良好" }
+        else if s >= 50 { color = UIColor(red: 1.0, green: 0.82, blue: 0.29, alpha: 1); label = "一般" }
+        else { color = UIColor(red: 1.0, green: 0.52, blue: 0.38, alpha: 1); label = "待调整" }
+        ctx.setStrokeColor(color.cgColor)
+        let end = -CGFloat.pi/2 + CGFloat.pi*2*CGFloat(s)/100
+        ctx.addArc(center: CGPoint(x: cx, y: cy), radius: radius, startAngle: -CGFloat.pi/2, endAngle: end, clockwise: false)
+        ctx.strokePath()
+
+        let num = "\(s)" as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.boldSystemFont(ofSize: 22),
+            .foregroundColor: color
+        ]
+        let ts = num.size(withAttributes: attrs)
+        num.draw(at: CGPoint(x: cx - ts.width/2, y: cy - ts.height/2), withAttributes: attrs)
+
+        let lab = label as NSString
+        let lattrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 10),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.7)
+        ]
+        let ls = lab.size(withAttributes: lattrs)
+        lab.draw(at: CGPoint(x: cx - ls.width/2, y: rect.height - 16), withAttributes: lattrs)
     }
 }
 
 // MARK: - 相机控制器
 
-final class CameraViewController: UIViewController {
+final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate {
 
     // 会话与输出
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.h.poseguide.session")
+    private let videoQueue = DispatchQueue(label: "com.h.poseguide.video")
     private let photoOutput = AVCapturePhotoOutput()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let poseRequest = VNDetectHumanBodyPoseRequest()
     private var previewLayer: AVCaptureVideoPreviewLayer!
     private var currentInput: AVCaptureDeviceInput?
     private var isSessionConfigured = false
     private var isCapturing = false
+    private var frameCounter = 0
 
     // 状态
     private var isFront = true
+    private var sceneMode: SceneMode = .portrait
+    private var guideLine: GuideLine = .thirds
+    private var aiActive = false
+    private var poseTemplate = 0
+    private var smoothScore: Float? = nil
 
     // 界面
     private let overlayView = CompositionOverlayView()
+    private let scoreView = ScoreRingView()
     private let flashView = UIView()
     private let hintLabel = UILabel()
-    private let gridButton = UIButton(type: .system)
+    private let aiButton = UIButton(type: .system)
+    private let modeButton = UIButton(type: .system)
+    private let guideButton = UIButton(type: .system)
+    private let poseButton = UIButton(type: .system)
     private let flipButton = UIButton(type: .system)
     private let shutterButton = UIButton(type: .custom)
     private var hintWorkItem: DispatchWorkItem?
+
+    private let green = UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1)
 
     // MARK: 生命周期
 
@@ -139,10 +487,7 @@ final class CameraViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer.frame = view.bounds
-        overlayView.frame = view.bounds
-        flashView.frame = view.bounds
         shutterButton.layer.cornerRadius = shutterButton.bounds.width / 2
-        updateOverlayFrame()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -154,163 +499,165 @@ final class CameraViewController: UIViewController {
 
     private func setupPreview() {
         previewLayer = AVCaptureVideoPreviewLayer(session: session)
-        // 用 resizeAspect 而不是 resizeAspectFill：完整显示成像画幅，
-        // 三分线才能和真正拍出来的照片严格对应
         previewLayer.videoGravity = .resizeAspect
         previewLayer.frame = view.bounds
         view.layer.insertSublayer(previewLayer, at: 0)
-    }
-
-    /// 把相机成像区域换算成视图坐标，三分线画在这个区域里
-    private func updateOverlayFrame() {
-        guard previewLayer != nil,
-              previewLayer.bounds.width > 0,
-              previewLayer.connection != nil else { return }
-
-        let topLeft = previewLayer.layerPointConverted(fromCaptureDevicePoint: CGPoint(x: 0, y: 0))
-        let bottomRight = previewLayer.layerPointConverted(fromCaptureDevicePoint: CGPoint(x: 1, y: 1))
-        let rect = CGRect(
-            x: min(topLeft.x, bottomRight.x),
-            y: min(topLeft.y, bottomRight.y),
-            width: abs(bottomRight.x - topLeft.x),
-            height: abs(bottomRight.y - topLeft.y)
-        ).intersection(previewLayer.bounds)
-
-        guard !rect.isNull, rect.width > 1, rect.height > 1 else { return }
-        overlayView.frameRect = rect
+        overlayView.previewLayer = previewLayer
     }
 
     // MARK: 界面
 
     private func setupUI() {
         overlayView.frame = view.bounds
-        overlayView.showsGrid = true
+        view.addSubview(overlayView)
 
         flashView.frame = view.bounds
         flashView.backgroundColor = .white
         flashView.alpha = 0
         flashView.isUserInteractionEnabled = false
+        view.addSubview(flashView)
 
-        hintLabel.text = "把主体放在交叉点上，留出呼吸空间"
+        hintLabel.text = "点「AI构图」开始引导"
         hintLabel.textColor = .white
         hintLabel.font = UIFont.systemFont(ofSize: 13, weight: .medium)
         hintLabel.textAlignment = .center
-        hintLabel.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        hintLabel.backgroundColor = UIColor.black.withAlphaComponent(0.5)
         hintLabel.layer.cornerRadius = 11
         hintLabel.clipsToBounds = true
-        hintLabel.numberOfLines = 2
+        hintLabel.numberOfLines = 3
+        view.addSubview(hintLabel)
 
-        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
-        gridButton.setImage(UIImage(systemName: "square.grid.3x3", withConfiguration: symbolConfig), for: .normal)
-        flipButton.setImage(UIImage(systemName: "arrow.triangle.2.circlepath.camera", withConfiguration: symbolConfig), for: .normal)
-        gridButton.tintColor = .systemGreen
-        flipButton.tintColor = .white
-        style(round: gridButton)
-        style(round: flipButton)
-        gridButton.addTarget(self, action: #selector(toggleGrid), for: .touchUpInside)
+        aiButton.setTitle("✦ AI构图", for: .normal)
+        modeButton.setTitle("👤 人像", for: .normal)
+        guideButton.setTitle("⊞ 三分线", for: .normal)
+        poseButton.setTitle("🕺 姿势:关", for: .normal)
+        flipButton.setTitle("🔄 翻转", for: .normal)
+        styleButton(aiButton)
+        styleButton(modeButton)
+        styleButton(guideButton)
+        styleButton(poseButton)
+        styleButton(flipButton)
+
+        aiButton.addTarget(self, action: #selector(toggleAI), for: .touchUpInside)
+        modeButton.addTarget(self, action: #selector(toggleMode), for: .touchUpInside)
+        guideButton.addTarget(self, action: #selector(cycleGuide), for: .touchUpInside)
+        poseButton.addTarget(self, action: #selector(cyclePose), for: .touchUpInside)
         flipButton.addTarget(self, action: #selector(flip), for: .touchUpInside)
 
         shutterButton.backgroundColor = .white
         shutterButton.layer.borderWidth = 4
         shutterButton.layer.borderColor = UIColor.white.withAlphaComponent(0.9).cgColor
-        shutterButton.layer.masksToBounds = true
-        shutterButton.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
         shutterButton.addTarget(self, action: #selector(shutterDown), for: .touchDown)
         shutterButton.addTarget(self, action: #selector(shutterUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        shutterButton.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
 
-        [overlayView, flashView, hintLabel, gridButton, shutterButton, flipButton].forEach {
+        let row1 = UIStackView(arrangedSubviews: [aiButton, modeButton, guideButton])
+        row1.axis = .horizontal; row1.distribution = .fillEqually; row1.spacing = 8
+        let row2 = UIStackView(arrangedSubviews: [poseButton, flipButton])
+        row2.axis = .horizontal; row2.distribution = .fillEqually; row2.spacing = 8
+        let spacer = UIView()
+        let row3 = UIStackView(arrangedSubviews: [spacer, shutterButton, spacer])
+        row3.axis = .horizontal; row3.distribution = .equalCentering; row3.alignment = .center
+
+        [row1, row2, row3, scoreView].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview($0)
         }
 
+        let pad: CGFloat = 20
         NSLayoutConstraint.activate([
-            overlayView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            overlayView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            overlayView.topAnchor.constraint(equalTo: view.topAnchor),
-            overlayView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-
-            flashView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            flashView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            flashView.topAnchor.constraint(equalTo: view.topAnchor),
-            flashView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-
-            hintLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             hintLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            hintLabel.widthAnchor.constraint(equalToConstant: 262),
-            hintLabel.heightAnchor.constraint(equalToConstant: 36),
+            hintLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: pad),
+            hintLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -pad),
+            hintLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
 
-            shutterButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            shutterButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -32),
-            shutterButton.widthAnchor.constraint(equalToConstant: 76),
-            shutterButton.heightAnchor.constraint(equalToConstant: 76),
+            scoreView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            scoreView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: pad),
+            scoreView.widthAnchor.constraint(equalToConstant: 66),
+            scoreView.heightAnchor.constraint(equalToConstant: 78),
 
-            gridButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 32),
-            gridButton.centerYAnchor.constraint(equalTo: shutterButton.centerYAnchor),
-            gridButton.widthAnchor.constraint(equalToConstant: 48),
-            gridButton.heightAnchor.constraint(equalToConstant: 48),
+            row1.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: pad),
+            row1.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -pad),
+            row1.bottomAnchor.constraint(equalTo: row2.topAnchor, constant: -8),
 
-            flipButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -32),
-            flipButton.centerYAnchor.constraint(equalTo: shutterButton.centerYAnchor),
-            flipButton.widthAnchor.constraint(equalToConstant: 48),
-            flipButton.heightAnchor.constraint(equalToConstant: 48)
+            row2.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: pad),
+            row2.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -pad),
+            row2.bottomAnchor.constraint(equalTo: row3.topAnchor, constant: -12),
+
+            row3.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: pad),
+            row3.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -pad),
+            row3.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -18),
+            shutterButton.widthAnchor.constraint(equalToConstant: 72),
+            shutterButton.heightAnchor.constraint(equalToConstant: 72)
         ])
+        refreshHint()
     }
 
-    private func style(round button: UIButton) {
-        button.backgroundColor = UIColor.black.withAlphaComponent(0.45)
-        button.layer.cornerRadius = 24
-        button.layer.masksToBounds = true
+    private func styleButton(_ button: UIButton) {
+        button.backgroundColor = UIColor.black.withAlphaComponent(0.5)
+        button.setTitleColor(.white, for: .normal)
+        button.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        button.layer.cornerRadius = 18
+        button.heightAnchor.constraint(equalToConstant: 38).isActive = true
     }
 
     // MARK: 交互
 
-    @objc private func toggleGrid() {
-        overlayView.showsGrid.toggle()
-        gridButton.tintColor = overlayView.showsGrid ? .systemGreen : .white
-        UISelectionFeedbackGenerator().selectionChanged()
+    @objc private func toggleAI() {
+        aiActive = !aiActive
+        smoothScore = nil
+        aiButton.backgroundColor = aiActive ? green.withAlphaComponent(0.85) : UIColor.black.withAlphaComponent(0.5)
+        overlayView.aiOn = aiActive
+        if !aiActive { overlayView.pose = PoseSnapshot(); scoreView.score = nil }
         refreshHint()
     }
 
-    @objc private func flip() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        let targetIsFront = !isFront
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            self.session.beginConfiguration()
-            let switched = self.switchInput(to: targetIsFront ? .front : .back)
-            self.session.commitConfiguration()
+    @objc private func toggleMode() {
+        sceneMode = SceneMode(rawValue: (sceneMode.rawValue + 1) % 3) ?? .portrait
+        let names = ["👤 人像", "🏞 风景", "🖍 物品"]
+        modeButton.setTitle(names[sceneMode.rawValue], for: .normal)
+        smoothScore = nil
+        scoreView.score = nil
+        overlayView.sceneMode = sceneMode
+        overlayView.result = GuideResult()
+        overlayView.setNeedsDisplay()
+        refreshHint()
+    }
 
-            guard switched else { return }
-            DispatchQueue.main.async {
-                self.isFront = targetIsFront
-                self.refreshPreviewConnection()
-            }
-        }
+    @objc private func cycleGuide() {
+        guideLine = GuideLine(rawValue: (guideLine.rawValue + 1) % 3) ?? .thirds
+        let names = ["⊞ 三分线", "◉ 螺旋", "＋ 对称"]
+        guideButton.setTitle(names[guideLine.rawValue], for: .normal)
+        overlayView.guideLine = guideLine
+        overlayView.setNeedsDisplay()
+    }
+
+    @objc private func cyclePose() {
+        poseTemplate = (poseTemplate + 1) % POSES.count
+        poseButton.setTitle("🕺 姿势:" + POSE_NAMES[poseTemplate], for: .normal)
+        poseButton.backgroundColor = poseTemplate > 0 ? green.withAlphaComponent(0.4) : UIColor.black.withAlphaComponent(0.5)
+        overlayView.poseTemplate = poseTemplate
+        overlayView.setNeedsDisplay()
+    }
+
+    @objc private func flip() {
+        isFront = !isFront
+        reconfigureCamera()
     }
 
     @objc private func shutterDown() {
-        UIView.animate(withDuration: 0.12) {
-            self.shutterButton.transform = CGAffineTransform(scaleX: 0.88, y: 0.88)
-        }
+        UIView.animate(withDuration: 0.12) { self.shutterButton.transform = CGAffineTransform(scaleX: 0.88, y: 0.88) }
     }
-
     @objc private func shutterUp() {
         UIView.animate(withDuration: 0.25, delay: 0, usingSpringWithDamping: 0.6, initialSpringVelocity: 0.5) {
             self.shutterButton.transform = .identity
         }
     }
-
     @objc private func shutterTapped() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        playShutterFlash()
-        capturePhoto()
-    }
-
-    private func playShutterFlash() {
         flashView.alpha = 0.9
-        UIView.animate(withDuration: 0.3, animations: {
-            self.flashView.alpha = 0
-        })
+        UIView.animate(withDuration: 0.3) { self.flashView.alpha = 0 }
+        capturePhoto()
     }
 
     // MARK: 提示文案
@@ -326,9 +673,15 @@ final class CameraViewController: UIViewController {
     }
 
     private func refreshHint() {
-        hintLabel.text = overlayView.showsGrid
-            ? "把主体放在交叉点上，留出呼吸空间"
-            : "左下角可开启三分构图辅助"
+        if !aiActive {
+            hintLabel.text = "✦ 点「AI构图」开始引导"
+            return
+        }
+        switch sceneMode {
+        case .portrait: hintLabel.text = "站进画面，AI 会指引你移动"
+        case .scene: hintLabel.text = "🏞 把地平线放在三分线，保持手机水平"
+        case .object: hintLabel.text = "🖍 把主体放进方框，留白、背景干净"
+        }
     }
 
     // MARK: 相机配置
@@ -336,26 +689,23 @@ final class CameraViewController: UIViewController {
     private func requestCameraAndStart() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            configureSession()
+            reconfigureCamera()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                guard let self else { return }
-                if granted {
-                    self.configureSession()
-                } else {
-                    DispatchQueue.main.async {
-                        self.showHint("请在「设置 → 构图教练」中允许使用相机")
-                    }
-                }
+                guard let self = self else { return }
+                if granted { self.reconfigureCamera() }
             }
         default:
-            showHint("请在「设置 → 构图教练」中允许使用相机")
+            showHint("请在设置中允许使用相机")
         }
     }
 
-    private func configureSession() {
+    private func reconfigureCamera() {
         sessionQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self = self else { return }
+            let position: AVCaptureDevice.Position = self.isFront ? .front : .back
+            guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
+                  let input = try? AVCaptureDeviceInput(device: device) else { return }
 
             self.session.beginConfiguration()
             self.session.sessionPreset = .photo
@@ -365,188 +715,223 @@ final class CameraViewController: UIViewController {
                     self.session.addOutput(self.photoOutput)
                     self.photoOutput.maxPhotoQualityPrioritization = .quality
                 }
+                if self.session.canAddOutput(self.videoOutput) {
+                    self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                    self.videoOutput.alwaysDiscardsLateVideoFrames = true
+                    self.videoOutput.setSampleBufferDelegate(self, queue: self.videoQueue)
+                    self.session.addOutput(self.videoOutput)
+                }
                 self.isSessionConfigured = true
             }
 
-            _ = self.switchInput(to: .front)
+            if let current = self.currentInput { self.session.removeInput(current) }
+            if self.session.canAddInput(input) {
+                self.session.addInput(input)
+                self.currentInput = input
+            }
+            // 输出连接方向固定竖屏（老 API，避免用 iOS17 的 previewLayer.connection）
+            if let conn = self.videoOutput.connection(with: .video) {
+                if conn.isVideoOrientationSupported { conn.videoOrientation = .portrait }
+            }
+            if let conn = self.photoOutput.connection(with: .video) {
+                if conn.isVideoOrientationSupported { conn.videoOrientation = .portrait }
+            }
             self.session.commitConfiguration()
 
-            if !self.session.isRunning {
-                self.session.startRunning()
-            }
-
-            DispatchQueue.main.async {
-                self.isFront = true
-                self.refreshPreviewConnection()
-            }
+            if !self.session.isRunning { self.session.startRunning() }
         }
     }
 
-    /// 切换视频输入。必须在 beginConfiguration / commitConfiguration 之间调用。
-    @discardableResult
-    private func switchInput(to position: AVCaptureDevice.Position) -> Bool {
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
-              let newInput = try? AVCaptureDeviceInput(device: device) else {
-            return false
+    private func stopSession() {
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.session.isRunning { self.session.stopRunning() }
         }
-
-        let previous = currentInput
-        if let previous = previous {
-            session.removeInput(previous)
-        }
-
-        if session.canAddInput(newInput) {
-            session.addInput(newInput)
-            currentInput = newInput
-            return true
-        }
-
-        // 失败则回滚到原输入
-        if let previous = previous, session.canAddInput(previous) {
-            session.addInput(previous)
-            currentInput = previous
-        }
-        return false
     }
 
-    /// 预览镜像必须设在 previewLayer 的 connection 上，而不是 input 的 connection 上。
-    private func applyMirroring() {
-        guard let connection = previewLayer.connection else { return }
-
-        if connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = isFront
+    private func startSession() {
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            if !self.session.isRunning && self.isSessionConfigured { self.session.startRunning() }
         }
+    }
 
-        if #available(iOS 17.0, *) {
-            if connection.isVideoRotationAngleSupported(90) {
-                connection.videoRotationAngle = 90
+    private func observeAppLifecycle() {
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+    @objc private func appWillResignActive() { stopSession() }
+    @objc private func appDidBecomeActive() { startSession() }
+
+    // MARK: - Vision 逐帧检测
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard aiActive else { return }
+        frameCounter += 1
+        if frameCounter % 3 != 0 { return }   // 节流：约每 3 帧检测一次，省电
+
+        let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, options: [:])
+        do {
+            try handler.perform([poseRequest])
+        } catch { return }
+
+        guard let observation = poseRequest.results?.first as? VNHumanBodyPoseObservation else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if self.sceneMode == .portrait {
+                    self.overlayView.pose = PoseSnapshot()
+                    self.scoreView.score = nil
+                    self.hintLabel.text = "未检测到人物，站进画面"
+                }
             }
-        } else if connection.isVideoOrientationSupported {
-            connection.videoOrientation = .portrait
+            return
+        }
+
+        // Vision 坐标：原点左下、y 向上。转成左上原点归一化坐标，方便与绘图/网页版逻辑一致
+        var snap = PoseSnapshot()
+        snap.valid = true
+        if let dict = try? observation.recognizedPoints(.all) {
+            for (name, point) in dict {
+                if point.confidence > 0.2 {
+                    snap.joints[name] = CGPoint(x: CGFloat(point.location.x), y: CGFloat(1 - point.location.y))
+                }
+            }
+        }
+
+        let result = evaluate(pose: snap)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.overlayView.pose = snap
+            self.overlayView.result = result
+            self.overlayView.setNeedsDisplay()
+            if let s = result.score {
+                if let old = self.smoothScore { self.smoothScore = old * 0.65 + Float(s) * 0.35 }
+                else { self.smoothScore = Float(s) }
+                self.scoreView.score = Int(self.smoothScore ?? 0)
+            } else {
+                self.scoreView.score = nil
+            }
+            self.hintLabel.text = result.line1
+            if !result.line2.isEmpty { self.hintLabel.text = result.line1 + "\n" + result.line2 }
+            if !result.line3.isEmpty { self.hintLabel.text = (self.hintLabel.text ?? "") + "\n" + result.line3 }
         }
     }
 
-    /// 切换输入后预览层的 connection 会重建，立即应用一次并补一次，避免时序导致镜像/方向丢失
-    private func refreshPreviewConnection() {
-        applyMirroring()
-        updateOverlayFrame()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.applyMirroring()
-            self?.updateOverlayFrame()
+    // MARK: 构图判断（逻辑与网页版一致）
+
+    private func evaluate(pose p: PoseSnapshot) -> GuideResult {
+        var r = GuideResult()
+        guard let nose = p.joints[.nose],
+              let lh = p.joints[.leftHip], let rh = p.joints[.rightHip],
+              let ls = p.joints[.leftShoulder], let rs = p.joints[.rightShoulder] else {
+            r.line1 = "未检测到人物，站进画面"
+            return r
         }
+
+        let hx = (lh.x + rh.x) / 2
+        let hy = (lh.y + rh.y) / 2
+        let noseY = nose.y
+        let bodyH = hy - noseY       // 头到髋，反映远近
+
+        r.subject = CGPoint(x: hx, y: hy)
+        r.target = CGPoint(x: 0.5, y: 0.5)
+
+        // ① 水平居中
+        var goodH = false
+        if hx < 1.0/3 { r.line1 = "人物偏左 → 手机向左移" }
+        else if hx > 2.0/3 { r.line1 = "人物偏右 → 手机向右移" }
+        else { r.line1 = "水平居中，很好"; goodH = true }
+
+        // ② 远近
+        var goodD = false
+        var distText = ""
+        if bodyH < 0.18 { distText = "人有点远，靠近一点" }
+        else if bodyH > 0.55 { distText = "人有点近，退后一点" }
+        else { distText = "距离合适"; goodD = true }
+
+        // ③ 机位高低
+        var goodV = false
+        var vText = ""
+        if noseY < 0.25 { vText = "头偏上，手机抬高一点" }
+        else if noseY > 0.45 { vText = "头偏下，手机放低一点" }
+        else { vText = "机位高度合适"; goodV = true }
+
+        r.line2 = distText
+        r.line3 = vText
+        r.line1Good = goodH
+        r.line2Good = goodD
+        r.line3Good = goodV
+        r.allGood = goodH && goodD && goodV
+        if r.allGood {
+            r.line1 = "✓ 构图到位，可以拍"
+            r.line2 = ""
+            r.line3 = "保持住"
+        }
+
+        // 四维度美学评分
+        let sC = band(hx, 1.0/3, 2.0/3, 0.10)
+        let sD = band(bodyH, 0.18, 0.55, 0.05)
+        let sA = band(noseY, 0.25, 0.45, 0.06)
+        var sT: CGFloat = 1
+        let dx = abs(rs.x - ls.x)
+        if dx > 0.001 {
+            sT = band(abs(rs.y - ls.y) / dx, 0, 0.12, 0.10)
+        }
+        let weighted = 0.28*sC + 0.27*sD + 0.25*sA + 0.20*sT
+        let worst = min(sC, sD, sA, sT)
+        let score = weighted * (0.55 + 0.45*worst) * 100
+        r.score = Int(max(0, min(100, score)))
+        return r
+    }
+
+    private func band(_ x: CGFloat, _ lo: CGFloat, _ hi: CGFloat, _ falloff: CGFloat) -> CGFloat {
+        if x >= lo && x <= hi { return 1 }
+        let d = x < lo ? (lo - x) : (x - hi)
+        return exp(-0.5 * pow(d / falloff, 2))
     }
 
     // MARK: 拍照
 
     private func capturePhoto() {
         sessionQueue.async { [weak self] in
-            guard let self, self.session.isRunning, !self.isCapturing else { return }
-            guard let connection = self.photoOutput.connection(with: .video) else { return }
-
+            guard let self = self, self.session.isRunning, !self.isCapturing else { return }
             self.isCapturing = true
-
-            // 自拍时让照片和预览保持一致（都是镜像的）
-            if connection.isVideoMirroringSupported {
-                connection.automaticallyAdjustsVideoMirroring = false
-                connection.isVideoMirrored = self.isFront
-            }
-            if #available(iOS 17.0, *) {
-                if connection.isVideoRotationAngleSupported(90) {
-                    connection.videoRotationAngle = 90
-                }
-            } else if connection.isVideoOrientationSupported {
-                connection.videoOrientation = .portrait
-            }
-
             let settings = AVCapturePhotoSettings()
             settings.flashMode = .off
             if self.photoOutput.maxPhotoQualityPrioritization == .quality {
                 settings.photoQualityPrioritization = .quality
             }
-
             self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        sessionQueue.async { [weak self] in self?.isCapturing = false }
+        if let error = error {
+            DispatchQueue.main.async { self.showHint("拍摄失败：\(error.localizedDescription)") }
+            return
+        }
+        guard let data = photo.fileDataRepresentation(), let image = UIImage(data: data) else {
+            DispatchQueue.main.async { self.showHint("照片处理失败") }
+            return
+        }
+        saveToLibrary(image)
     }
 
     private func saveToLibrary(_ image: UIImage) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
             guard status == .authorized || status == .limited else {
-                DispatchQueue.main.async {
-                    self?.showHint("没有相册写入权限，请在设置中允许")
-                }
+                DispatchQueue.main.async { self?.showHint("没有相册写入权限，请在设置中允许") }
                 return
             }
-
             PHPhotoLibrary.shared().performChanges({
                 PHAssetChangeRequest.creationRequestForAsset(from: image)
             }) { success, _ in
                 DispatchQueue.main.async {
-                    self?.showHint(success ? "已保存到相册" : "保存失败，请稍后重试")
+                    self?.showHint(success ? "✓ 已保存到相册" : "保存失败，请稍后重试")
                 }
             }
         }
-    }
-
-    // MARK: 会话开停
-
-    private func stopSession() {
-        sessionQueue.async { [weak self] in
-            guard let self, self.session.isRunning else { return }
-            self.session.stopRunning()
-        }
-    }
-
-    private func startSession() {
-        sessionQueue.async { [weak self] in
-            guard let self, !self.session.isRunning, self.isSessionConfigured else { return }
-            self.session.startRunning()
-        }
-    }
-
-    private func observeAppLifecycle() {
-        let center = NotificationCenter.default
-        center.addObserver(self, selector: #selector(appWillResignActive),
-                           name: UIApplication.willResignActiveNotification, object: nil)
-        center.addObserver(self, selector: #selector(appDidBecomeActive),
-                           name: UIApplication.didBecomeActiveNotification, object: nil)
-    }
-
-    @objc private func appWillResignActive() {
-        stopSession()
-    }
-
-    @objc private func appDidBecomeActive() {
-        startSession()
-    }
-}
-
-// MARK: - 拍照回调
-
-extension CameraViewController: AVCapturePhotoCaptureDelegate {
-
-    func photoOutput(_ output: AVCapturePhotoOutput,
-                     didFinishProcessingPhoto photo: AVCapturePhoto,
-                     error: Error?) {
-        sessionQueue.async { [weak self] in
-            self?.isCapturing = false
-        }
-
-        if let error = error {
-            DispatchQueue.main.async {
-                self.showHint("拍摄失败：\(error.localizedDescription)")
-            }
-            return
-        }
-
-        guard let data = photo.fileDataRepresentation(),
-              let image = UIImage(data: data) else {
-            DispatchQueue.main.async {
-                self.showHint("照片处理失败")
-            }
-            return
-        }
-
-        saveToLibrary(image)
     }
 }
