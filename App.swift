@@ -200,7 +200,7 @@ final class CompositionOverlayView: UIView {
     private func drawThirds(_ ctx: CGContext, _ r: CGRect) {
         ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.55).cgColor)
         ctx.setLineWidth(1)
-        ctx.setLineDash([6, 5], count: 2, phase: 0)
+        ctx.setLineDash(phase: 0, lengths: [6, 5])
         let p = UIBezierPath()
         for i in 1...2 {
             let x = r.minX + r.width * CGFloat(i) / 3
@@ -209,11 +209,11 @@ final class CompositionOverlayView: UIView {
             p.move(to: CGPoint(x: r.minX, y: y)); p.addLine(to: CGPoint(x: r.maxX, y: y))
         }
         ctx.addPath(p.cgPath); ctx.strokePath()
-        ctx.setLineDash([], count: 0, phase: 0)
+        ctx.setLineDash(phase: 0, lengths: [])
     }
 
     private func drawSpiral(_ ctx: CGContext, _ r: CGRect) {
-        let phi: CGFloat = (1 + sqrt(5)) / 2
+        let phi: CGFloat = (1 + sqrt(CGFloat(5))) / 2
         let b: CGFloat = log(phi) / (CGFloat.pi / 2)
         let cx = r.midX, cy = r.midY
         let a = max(r.width, r.height) * 0.02
@@ -263,14 +263,14 @@ final class CompositionOverlayView: UIView {
             ctx.setAlpha(0.55)
             ctx.setStrokeColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
             ctx.setLineWidth(4)
-            ctx.setLineDash([9, 7], count: 2, phase: 0)
+            ctx.setLineDash(phase: 0, lengths: [9, 7])
             let path = UIBezierPath()
             for (a, b) in POSE_BONES {
                 let pa = viewPoint(kps[a]), pb = viewPoint(kps[b])
                 path.move(to: pa); path.addLine(to: pb)
             }
             ctx.addPath(path.cgPath); ctx.strokePath()
-            ctx.setLineDash([], count: 0, phase: 0)
+            ctx.setLineDash(phase: 0, lengths: [])
             ctx.restoreGState()
         }
 
@@ -308,9 +308,9 @@ final class CompositionOverlayView: UIView {
         let ty = r.minY + r.height / 3
         ctx.setLineWidth(result.allGood ? 3 : 2)
         ctx.setStrokeColor((result.allGood ? UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1) : UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 0.6)).cgColor)
-        ctx.setLineDash(result.allGood ? [] : [6, 7], count: result.allGood ? 0 : 2, phase: 0)
+        ctx.setLineDash(phase: 0, lengths: result.allGood ? [CGFloat]() : [6, 7])
         ctx.move(to: CGPoint(x: r.minX, y: ty)); ctx.addLine(to: CGPoint(x: r.maxX, y: ty)); ctx.strokePath()
-        ctx.setLineDash([], count: 0, phase: 0)
+        ctx.setLineDash(phase: 0, lengths: [])
     }
 
     // MARK: 物品：中心主体框
@@ -320,9 +320,9 @@ final class CompositionOverlayView: UIView {
         let box = CGRect(x: t.x - side/2, y: t.y - side/2, width: side, height: side)
         ctx.setLineWidth(result.allGood ? 3 : 2)
         ctx.setStrokeColor((result.allGood ? UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1) : UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1)).cgColor)
-        ctx.setLineDash(result.allGood ? [] : [10, 7], count: result.allGood ? 0 : 2, phase: 0)
+        ctx.setLineDash(phase: 0, lengths: result.allGood ? [CGFloat]() : [10, 7])
         ctx.addRect(box); ctx.strokePath()
-        ctx.setLineDash([], count: 0, phase: 0)
+        ctx.setLineDash(phase: 0, lengths: [])
     }
 
     // MARK: 通用绘制
@@ -338,9 +338,9 @@ final class CompositionOverlayView: UIView {
         ctx.setStrokeColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
         ctx.setFillColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
         ctx.setLineWidth(3); ctx.setLineCap(.round)
-        ctx.setLineDash([9, 7], count: 2, phase: 0)
+        ctx.setLineDash(phase: 0, lengths: [9, 7])
         ctx.move(to: CGPoint(x: sx, y: sy)); ctx.addLine(to: CGPoint(x: ex, y: ey)); ctx.strokePath()
-        ctx.setLineDash([], count: 0, phase: 0)
+        ctx.setLineDash(phase: 0, lengths: [])
         let ah: CGFloat = max(13, min(24, bounds.width * 0.022))
         let ang = atan2(ey - sy, ex - sx)
         let p = UIBezierPath()
@@ -356,7 +356,7 @@ final class CompositionOverlayView: UIView {
         ctx.setLineWidth(3)
         if locked {
             ctx.setStrokeColor(UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1).cgColor)
-            ctx.setLineDash([], count: 0, phase: 0)
+            ctx.setLineDash(phase: 0, lengths: [])
             ctx.addArc(center: c, radius: radius, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
             ctx.strokePath()
             let p = UIBezierPath()
@@ -366,10 +366,10 @@ final class CompositionOverlayView: UIView {
             ctx.addPath(p.cgPath); ctx.strokePath()
         } else {
             ctx.setStrokeColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
-            ctx.setLineDash([7, 6], count: 2, phase: 0)
+            ctx.setLineDash(phase: 0, lengths: [7, 6])
             ctx.addArc(center: c, radius: radius, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
             ctx.strokePath()
-            ctx.setLineDash([], count: 0, phase: 0)
+            ctx.setLineDash(phase: 0, lengths: [])
             let p = UIBezierPath()
             p.move(to: CGPoint(x: c.x - radius*0.34, y: c.y)); p.addLine(to: CGPoint(x: c.x + radius*0.34, y: c.y))
             p.move(to: CGPoint(x: c.x, y: c.y - radius*0.34)); p.addLine(to: CGPoint(x: c.x, y: c.y + radius*0.34))
@@ -888,7 +888,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private func band(_ x: CGFloat, _ lo: CGFloat, _ hi: CGFloat, _ falloff: CGFloat) -> CGFloat {
         if x >= lo && x <= hi { return 1 }
         let d = x < lo ? (lo - x) : (x - hi)
-        return exp(-0.5 * pow(d / falloff, 2))
+        return exp(-0.5 * pow(d / falloff, CGFloat(2)))
     }
 
     // MARK: 拍照
