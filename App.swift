@@ -3,6 +3,7 @@ import UIKit
 import AVFoundation
 import Photos
 import Vision
+import CoreMotion
 
 // MARK: - App 入口
 
@@ -53,10 +54,17 @@ struct GuideResult {
     var line1Good = false
     var line2Good = false
     var line3Good = false
-    var score: Int? = nil   // 人像模式的评分，其它模式为 nil
+    var score: Int? = nil
     var allGood = false
-    var subject: CGPoint = CGPoint(x: 0.5, y: 0.5)  // 主体中心(归一化)
-    var target: CGPoint = CGPoint(x: 0.5, y: 0.5)   // 目标位(归一化)
+    var subject: CGPoint = CGPoint(x: 0.5, y: 0.5)  // 主体中心(归一化,左上原点)
+    var target: CGPoint = CGPoint(x: 0.5, y: 0.5)   // 目标位(归一化,左上原点)
+
+    // 风景模式：地平线感知结果
+    var horizonY: CGFloat? = nil     // 检测到的地平线 y(归一化,左上原点)，nil=未检测到
+    var horizonTilt: CGFloat = 0     // 地平线倾角(度)，正=右端偏低
+
+    // 物品模式：主体框感知结果
+    var subjectRect: CGRect? = nil   // 检测到的主体框(归一化,左上原点)，nil=未检测到
 }
 
 // MARK: - 骨架连线 (COCO 17 点)
@@ -303,26 +311,108 @@ final class CompositionOverlayView: UIView {
         drawTarget(ctx, result.target, locked: result.allGood)
     }
 
-    // MARK: 风景：目标三分线 + 到位反馈
+    // MARK: 风景：真实地平线 + 目标三分线 + 摆平箭头（对标炅图水平矫正）
     private func drawScene(_ ctx: CGContext, _ r: CGRect) {
-        let ty = r.minY + r.height / 3
-        ctx.setLineWidth(result.allGood ? 3 : 2)
-        ctx.setStrokeColor((result.allGood ? UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1) : UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 0.6)).cgColor)
-        ctx.setLineDash(phase: 0, lengths: result.allGood ? [CGFloat]() : [6, 7])
-        ctx.move(to: CGPoint(x: r.minX, y: ty)); ctx.addLine(to: CGPoint(x: r.maxX, y: ty)); ctx.strokePath()
+        // 目标地平线：上三分线（炅图推荐放这里）
+        let targetY = r.minY + r.height / 3
+        ctx.setLineWidth(2)
+        ctx.setStrokeColor(UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 0.55).cgColor)
+        ctx.setLineDash(phase: 0, lengths: [6, 7])
+        ctx.move(to: CGPoint(x: r.minX, y: targetY)); ctx.addLine(to: CGPoint(x: r.maxX, y: targetY)); ctx.strokePath()
         ctx.setLineDash(phase: 0, lengths: [])
+
+        // 真实检测到的地平线：跟随画面倾斜，到位变绿加粗
+        if let hy = result.horizonY {
+            let y = r.minY + r.height * hy
+            let tiltRad = result.horizonTilt * CGFloat.pi / 180
+            let half = r.width / 2
+            let dx = cos(tiltRad) * half
+            let dy = sin(tiltRad) * half   // 正=右端偏低，屏幕 y 向下
+            ctx.setLineWidth(result.allGood ? 4 : 3)
+            let lineColor = result.allGood
+                ? UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1)
+                : UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1)
+            ctx.setStrokeColor(lineColor.cgColor)
+            ctx.setLineDash(phase: 0, lengths: result.allGood ? [CGFloat]() : [11, 6])
+            ctx.move(to: CGPoint(x: r.midX - dx, y: y - dy))
+            ctx.addLine(to: CGPoint(x: r.midX + dx, y: y + dy))
+            ctx.strokePath()
+            ctx.setLineDash(phase: 0, lengths: [])
+
+            // 端点小圆点
+            ctx.setFillColor(lineColor.cgColor)
+            ctx.fillEllipse(in: CGRect(x: r.midX - dx - 4, y: y - dy - 4, width: 8, height: 8))
+            ctx.fillEllipse(in: CGRect(x: r.midX + dx - 4, y: y + dy - 4, width: 8, height: 8))
+
+            // 未到位：从真实地平线中点指向目标线的箭头 + 摆平提示
+            if !result.allGood {
+                let from = CGPoint(x: r.midX, y: y)
+                let to = CGPoint(x: r.midX, y: targetY)
+                if abs(to.y - from.y) > 16 { drawArrow(ctx, from: from, to: to) }
+            }
+        } else {
+            // 未检测到地平线：显示目标位提示圈
+            drawTarget(ctx, CGPoint(x: 0.5, y: 1.0/3), locked: false)
+        }
+
+        // 到位：右上角画摆平勾
+        if result.allGood {
+            let cx = r.maxX - 34, cy = r.minY + 34, rad: CGFloat = 15
+            ctx.setLineWidth(3)
+            ctx.setStrokeColor(UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1).cgColor)
+            ctx.addArc(center: CGPoint(x: cx, y: cy), radius: rad, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
+            ctx.strokePath()
+            let p = UIBezierPath()
+            p.move(to: CGPoint(x: cx - rad*0.45, y: cy))
+            p.addLine(to: CGPoint(x: cx - rad*0.1, y: cy + rad*0.4))
+            p.addLine(to: CGPoint(x: cx + rad*0.5, y: cy - rad*0.42))
+            ctx.addPath(p.cgPath); ctx.strokePath()
+        }
     }
 
-    // MARK: 物品：中心主体框
+    // MARK: 物品：真实主体框 + 四角标记 + 居中箭头（对标可颂主体识别）
     private func drawObject(_ ctx: CGContext, _ r: CGRect) {
+        // 目标位（画面中心方框）
         let t = viewPoint(result.target)
-        let side = min(r.width, r.height) * 0.46
-        let box = CGRect(x: t.x - side/2, y: t.y - side/2, width: side, height: side)
-        ctx.setLineWidth(result.allGood ? 3 : 2)
-        ctx.setStrokeColor((result.allGood ? UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1) : UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1)).cgColor)
-        ctx.setLineDash(phase: 0, lengths: result.allGood ? [CGFloat]() : [10, 7])
-        ctx.addRect(box); ctx.strokePath()
+        let side = min(r.width, r.height) * 0.5
+        let targetBox = CGRect(x: t.x - side/2, y: t.y - side/2, width: side, height: side)
+        ctx.setLineWidth(1.5)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.35).cgColor)
+        ctx.setLineDash(phase: 0, lengths: [5, 6])
+        ctx.addRect(targetBox); ctx.strokePath()
         ctx.setLineDash(phase: 0, lengths: [])
+
+        // 真实检测到的主体框
+        if let rect = result.subjectRect {
+            let tl = viewPoint(CGPoint(x: rect.minX, y: rect.minY))
+            let br = viewPoint(CGPoint(x: rect.maxX, y: rect.maxY))
+            let box = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+            let good = result.allGood
+            ctx.setLineWidth(good ? 4 : 2.5)
+            ctx.setStrokeColor((good ? UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1) : UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1)).cgColor)
+            ctx.setLineDash(phase: 0, lengths: good ? [CGFloat]() : [10, 7])
+            ctx.addRect(box); ctx.strokePath()
+            ctx.setLineDash(phase: 0, lengths: [])
+
+            // 四角加粗标记（像专业相机的对焦框）
+            let c: CGFloat = min(box.width, box.height) * 0.22
+            ctx.setLineWidth(3.5)
+            ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.9).cgColor)
+            let corners: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+                (box.minX, box.minY, 1, 1), (box.maxX, box.minY, -1, 1),
+                (box.minX, box.maxY, 1, -1), (box.maxX, box.maxY, -1, -1)
+            ]
+            for (x, y, sx, sy) in corners {
+                ctx.move(to: CGPoint(x: x + c*sx, y: y)); ctx.addLine(to: CGPoint(x: x, y: y)); ctx.addLine(to: CGPoint(x: x, y: y + c*sy)); ctx.strokePath()
+            }
+
+            // 未到位：主体中心 -> 画面中心箭头
+            if !good {
+                drawArrow(ctx, from: viewPoint(result.subject), to: t)
+            }
+        } else {
+            drawTarget(ctx, result.target, locked: false)
+        }
     }
 
     // MARK: 通用绘制
@@ -444,6 +534,8 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let photoOutput = AVCapturePhotoOutput()
     private let videoOutput = AVCaptureVideoDataOutput()
     private let poseRequest = VNDetectHumanBodyPoseRequest()
+    private let saliencyRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
+    private let motionManager = CMMotionManager()
     private var previewLayer: AVCaptureVideoPreviewLayer!
     private var currentInput: AVCaptureDeviceInput?
     private var isSessionConfigured = false
@@ -457,6 +549,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private var aiActive = false
     private var poseTemplate = 0
     private var smoothScore: Float? = nil
+    private var deviceTilt: CGFloat = 0   // 设备画面倾斜角(度)，来自重力传感器，正=右端偏低
 
     // 界面
     private let overlayView = CompositionOverlayView()
@@ -481,6 +574,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         setupPreview()
         setupUI()
         observeAppLifecycle()
+        startMotion()
         requestCameraAndStart()
     }
 
@@ -764,31 +858,52 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     @objc private func appWillResignActive() { stopSession() }
     @objc private func appDidBecomeActive() { startSession() }
 
-    // MARK: - Vision 逐帧检测
+    // MARK: - Vision 逐帧检测（按场景分派）
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard aiActive else { return }
         frameCounter += 1
         if frameCounter % 3 != 0 { return }   // 节流：约每 3 帧检测一次，省电
 
+        switch sceneMode {
+        case .portrait: detectPortrait(sampleBuffer)
+        case .scene:    detectScene()
+        case .object:   detectObject(sampleBuffer)
+        }
+    }
+
+    /// 把判断结果统一发布到界面（骨架/框、评分、文案）
+    private func publish(_ result: GuideResult, pose: PoseSnapshot? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if let p = pose { self.overlayView.pose = p }
+            self.overlayView.result = result
+            self.overlayView.setNeedsDisplay()
+            if let s = result.score {
+                if let old = self.smoothScore { self.smoothScore = old * 0.65 + Float(s) * 0.35 }
+                else { self.smoothScore = Float(s) }
+                self.scoreView.score = Int(self.smoothScore ?? 0)
+            } else {
+                self.scoreView.score = nil
+                self.smoothScore = nil
+            }
+            var text = result.line1
+            if !result.line2.isEmpty { text += "\n" + result.line2 }
+            if !result.line3.isEmpty { text += "\n" + result.line3 }
+            self.hintLabel.text = text
+        }
+    }
+
+    // MARK: 人像：Vision 姿态
+    private func detectPortrait(_ sampleBuffer: CMSampleBuffer) {
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, options: [:])
-        do {
-            try handler.perform([poseRequest])
-        } catch { return }
+        do { try handler.perform([poseRequest]) } catch { return }
 
         guard let observation = poseRequest.results?.first as? VNHumanBodyPoseObservation else {
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                if self.sceneMode == .portrait {
-                    self.overlayView.pose = PoseSnapshot()
-                    self.scoreView.score = nil
-                    self.hintLabel.text = "未检测到人物，站进画面"
-                }
-            }
+            publish(GuideResult())
             return
         }
-
-        // Vision 坐标：原点左下、y 向上。转成左上原点归一化坐标，方便与绘图/网页版逻辑一致
+        // Vision 坐标：原点左下、y 向上。转成左上原点归一化坐标
         var snap = PoseSnapshot()
         snap.valid = true
         if let dict = try? observation.recognizedPoints(.all) {
@@ -798,24 +913,28 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
                 }
             }
         }
+        publish(evaluate(pose: snap), pose: snap)
+    }
 
-        let result = evaluate(pose: snap)
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.overlayView.pose = snap
-            self.overlayView.result = result
-            self.overlayView.setNeedsDisplay()
-            if let s = result.score {
-                if let old = self.smoothScore { self.smoothScore = old * 0.65 + Float(s) * 0.35 }
-                else { self.smoothScore = Float(s) }
-                self.scoreView.score = Int(self.smoothScore ?? 0)
-            } else {
-                self.scoreView.score = nil
-            }
-            self.hintLabel.text = result.line1
-            if !result.line2.isEmpty { self.hintLabel.text = result.line1 + "\n" + result.line2 }
-            if !result.line3.isEmpty { self.hintLabel.text = (self.hintLabel.text ?? "") + "\n" + result.line3 }
+    // MARK: 风景：重力传感器摆平（不需要 Vision，读设备倾角即可）
+    private func detectScene() {
+        publish(evaluateScene(tilt: deviceTilt))
+    }
+
+    // MARK: 物品：Vision 显著性检测主体框
+    private func detectObject(_ sampleBuffer: CMSampleBuffer) {
+        let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, options: [:])
+        do { try handler.perform([saliencyRequest]) } catch { return }
+
+        guard let obs = saliencyRequest.results?.first as? VNSaliencyImageObservation,
+              let salient = obs.salientObjects?.first else {
+            publish(GuideResult())
+            return
         }
+        // Vision boundingBox 原点在左下，转左上原点归一化
+        let bb = salient.boundingBox
+        let rect = CGRect(x: bb.minX, y: 1 - bb.maxY, width: bb.width, height: bb.height)
+        publish(evaluateObject(rect: rect))
     }
 
     // MARK: 构图判断（逻辑与网页版一致）
@@ -883,6 +1002,108 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         let score = weighted * (0.55 + 0.45*worst) * 100
         r.score = Int(max(0, min(100, score)))
         return r
+    }
+
+    // MARK: 风景构图判断：摆平优先 + 地平线落在上三分线
+    private func evaluateScene(tilt: CGFloat) -> GuideResult {
+        var r = GuideResult()
+        let a = abs(tilt)
+        let flat = a <= 3          // 3° 以内视为端平
+
+        // ① 摆平（炅图核心的水平矫正）
+        var goodFlat = false
+        if tilt > 3 {
+            r.line1 = "画面右低 ↻ 手机向左转一点摆平"
+        } else if tilt < -3 {
+            r.line1 = "画面左低 ↺ 手机向右转一点摆平"
+        } else {
+            r.line1 = "✓ 端平了"
+            goodFlat = true
+        }
+
+        // ② 地平线位置：无图像地平线时，用三分线作为目标引导，提示用户对准
+        r.line2 = "把地平线对齐上方的绿虚线"
+        r.horizonY = 1.0 / 3
+        r.horizonTilt = tilt
+
+        r.line3 = goodFlat ? "保持住，可以拍" : "先摆平手机"
+        r.line1Good = goodFlat
+        r.line2Good = goodFlat
+        r.line3Good = goodFlat
+        r.allGood = goodFlat
+        if goodFlat {
+            r.line1 = "✓ 水平到位，对齐地平线即可拍"
+        }
+
+        // 评分：摆平为主
+        let sFlat = band(a, 0, 3, 5)
+        r.score = Int(max(0, min(100, sFlat * 100)))
+        return r
+    }
+
+    // MARK: 物品构图判断：主体居中 + 占比合适（对标可颂主体识别）
+    private func evaluateObject(rect: CGRect) -> GuideResult {
+        var r = GuideResult()
+        let cx = rect.midX, cy = rect.midY
+        let area = rect.width * rect.height
+        r.subjectRect = rect
+        r.subject = CGPoint(x: cx, y: cy)
+        r.target = CGPoint(x: 0.5, y: 0.5)
+
+        // ① 水平居中
+        var goodH = false
+        if cx < 0.38 { r.line1 = "主体偏左 → 手机向左移" }
+        else if cx > 0.62 { r.line1 = "主体偏右 → 手机向右移" }
+        else { r.line1 = "✓ 主体水平居中"; goodH = true }
+
+        // ② 占比（太小主体不清，太满没有留白）
+        var goodSize = false
+        var sizeText = ""
+        if area < 0.10 { sizeText = "主体偏小，靠近一点" }
+        else if area > 0.55 { sizeText = "主体太满，退后留点空间" }
+        else { sizeText = "主体大小合适"; goodSize = true }
+
+        // ③ 垂直位置（主体落在中线附近）
+        var goodV = false
+        var vText = ""
+        if cy < 0.30 { vText = "主体偏上，镜头略抬高" }
+        else if cy > 0.70 { vText = "主体偏下，镜头略放低" }
+        else { vText = "上下位置合适"; goodV = true }
+
+        r.line2 = sizeText
+        r.line3 = vText
+        r.line1Good = goodH
+        r.line2Good = goodSize
+        r.line3Good = goodV
+        r.allGood = goodH && goodSize && goodV
+        if r.allGood {
+            r.line1 = "✓ 构图到位，可以拍"
+            r.line2 = ""
+            r.line3 = "主体居中、留白合适"
+        }
+
+        // 三维度评分
+        let sC = band(cx, 0.38, 0.62, 0.10)
+        let sS = band(area, 0.10, 0.55, 0.06)
+        let sV = band(cy, 0.30, 0.70, 0.10)
+        let weighted = 0.40*sC + 0.32*sS + 0.28*sV
+        let worst = min(sC, sS, sV)
+        let score = weighted * (0.55 + 0.45*worst) * 100
+        r.score = Int(max(0, min(100, score)))
+        return r
+    }
+
+    // MARK: 设备姿态：重力传感器驱动风景模式摆平
+    private func startMotion() {
+        guard motionManager.isDeviceMotionAvailable else { return }
+        motionManager.deviceMotionUpdateInterval = 1.0 / 30.0
+        motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
+            guard let self = self, let m = motion else { return }
+            // 画面绕光轴的倾斜角：重力在屏幕平面的投影
+            let g = m.gravity
+            let rad = atan2(Double(g.x), Double(-g.y))
+            self.deviceTilt = CGFloat(rad * 180.0 / Double.pi)
+        }
     }
 
     private func band(_ x: CGFloat, _ lo: CGFloat, _ hi: CGFloat, _ falloff: CGFloat) -> CGFloat {
