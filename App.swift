@@ -4,54 +4,11 @@ import AVFoundation
 import Photos
 import Vision
 import CoreMotion
-import Foundation
 
-// MARK: - 崩溃自诊断：崩溃原因落盘，下次启动红字显示，便于一次性定位
-final class CrashLogger {
-    static let shared = CrashLogger()
-    private let fileURL: URL
-    private let defaultsKey = "poseguide.last.crash"
-
-    private init() {
-        let dirs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
-        fileURL = (dirs.first ?? URL(fileURLWithPath: NSTemporaryDirectory()))
-            .appendingPathComponent("last_crash.txt", isDirectory: false)
-    }
-
-    func install() {
-        // 只捕获 Objective-C 异常。signal 捕获器在部分 TrollStore 环境会干扰启动，已移除。
-        NSSetUncaughtExceptionHandler { ex in
-            let reason = ex.reason ?? "未知异常"
-            let top = ex.callStackSymbols.prefix(10).joined(separator: "\n")
-            CrashLogger.shared.write("原因: \(reason)\n调用栈:\n\(top)")
-        }
-    }
-
-    fileprivate func write(_ text: String) {
-        try? text.write(to: fileURL, atomically: true, encoding: .utf8)
-        UserDefaults.standard.set(String(text.prefix(240)), forKey: defaultsKey)
-    }
-
-    func consume() -> String? {
-        var msg: String?
-        if let s = try? String(contentsOf: fileURL, encoding: .utf8), !s.isEmpty {
-            msg = s
-        } else if let s = UserDefaults.standard.string(forKey: defaultsKey) {
-            msg = s
-        }
-        try? FileManager.default.removeItem(at: fileURL)
-        UserDefaults.standard.removeObject(forKey: defaultsKey)
-        return msg
-    }
-}
-
-// MARK: - App 入口
+// MARK: - App 入口（干净启动，与旧版一致：不在 init 里做任何自定义操作）
 
 @main
 struct PoseGuideApp: App {
-    init() {
-        CrashLogger.shared.install()
-    }
     var body: some Scene {
         WindowGroup {
             DiagnosticView()
@@ -59,9 +16,8 @@ struct PoseGuideApp: App {
     }
 }
 
-/// 诊断首页：先确认 App 本身能启动；点按钮才进相机，崩溃原因回首页可见
+/// 诊断首页：纯 SwiftUI，只验证 App 能否启动；点按钮才进相机
 struct DiagnosticView: View {
-    @State private var crashText: String? = nil
     @State private var showCamera = false
 
     var body: some View {
@@ -69,19 +25,7 @@ struct DiagnosticView: View {
             Color(red: 0.07, green: 0.07, blue: 0.09).ignoresSafeArea(.all)
             VStack(spacing: 18) {
                 Text("构图教练").font(.largeTitle).fontWeight(.bold).foregroundColor(.white)
-                Text("诊断模式 · 点下面按钮进相机").font(.subheadline).foregroundColor(.gray)
-
-                if let t = crashText {
-                    ScrollView {
-                        Text("上次闪退原因：\n\(t)")
-                            .font(.caption).foregroundColor(.red)
-                            .padding()
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.white.opacity(0.08))
-                            .cornerRadius(10)
-                    }
-                    .frame(maxHeight: 220)
-                }
+                Text("启动成功 · 点下面按钮进相机").font(.subheadline).foregroundColor(.gray)
 
                 Button {
                     showCamera = true
@@ -95,14 +39,9 @@ struct DiagnosticView: View {
                 .fullScreenCover(isPresented: $showCamera) {
                     CameraView().ignoresSafeArea()
                 }
-
-                Text("闪退后重开这个页面，会显示上次崩溃原因。截图发我。")
-                    .font(.caption).foregroundColor(.gray)
-                    .multilineTextAlignment(.center).padding(.horizontal)
             }
             .padding()
         }
-        .onAppear { crashText = CrashLogger.shared.consume() }
     }
 }
 
@@ -431,7 +370,6 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let titleLabel = UILabel()
     private let descLabel = UILabel()
     private let hintLabel = UILabel()
-    private let crashBanner = UILabel()
 
     private let aiButton = UIButton(type: .system)
     private let modeButton = UIButton(type: .system)
@@ -588,30 +526,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         refreshChips()
         refreshTutorial()
         overlayView.aiOn = aiActive
-
-        showCrashBannerIfNeeded()
     }
-
-    /// 若上次崩溃过，红字显示原因，用户截图即可定位
-    private func showCrashBannerIfNeeded() {
-        guard let crash = CrashLogger.shared.consume() else { return }
-        crashBanner.translatesAutoresizingMaskIntoConstraints = false
-        crashBanner.numberOfLines = 0
-        crashBanner.backgroundColor = UIColor(red: 0.85, green: 0.12, blue: 0.12, alpha: 0.92)
-        crashBanner.textColor = .white
-        crashBanner.font = UIFont.systemFont(ofSize: 11, weight: .medium)
-        crashBanner.textAlignment = .left
-        crashBanner.text = "⚠️ 上次闪退原因（点此关闭，截图发我）\n" + String(crash.prefix(500))
-        crashBanner.isUserInteractionEnabled = true
-        crashBanner.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(hideCrashBanner)))
-        view.addSubview(crashBanner)
-        NSLayoutConstraint.activate([
-            crashBanner.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            crashBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            crashBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12)
-        ])
-    }
-    @objc private func hideCrashBanner() { crashBanner.removeFromSuperview() }
 
     private func chip(_ b: UIButton, active: Bool) {
         b.backgroundColor = active ? pink.withAlphaComponent(0.92) : UIColor.black.withAlphaComponent(0.5)
