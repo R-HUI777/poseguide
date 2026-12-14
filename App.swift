@@ -48,9 +48,9 @@ struct PoseSnapshot {
 
 /// 构图判断结果
 struct GuideResult {
-    var line1 = ""          // 主提示（左右/地平线/主体）
-    var line2 = ""          // 次提示（距离/曝光/背景）
-    var line3 = ""          // 机位/摆平/补充
+    var line1 = ""          // 主提示
+    var line2 = ""          // 次提示
+    var line3 = ""          // 补充
     var line1Good = false
     var line2Good = false
     var line3Good = false
@@ -59,12 +59,12 @@ struct GuideResult {
     var subject: CGPoint = CGPoint(x: 0.5, y: 0.5)  // 主体中心(归一化,左上原点)
     var target: CGPoint = CGPoint(x: 0.5, y: 0.5)   // 目标位(归一化,左上原点)
 
-    // 风景模式：地平线感知结果
-    var horizonY: CGFloat? = nil     // 检测到的地平线 y(归一化,左上原点)，nil=未检测到
-    var horizonTilt: CGFloat = 0     // 地平线倾角(度)，正=右端偏低
+    // 风景模式：重心水平 + 目标三分线
+    var horizonY: CGFloat? = nil
+    var horizonTilt: CGFloat = 0
 
     // 物品模式：主体框感知结果
-    var subjectRect: CGRect? = nil   // 检测到的主体框(归一化,左上原点)，nil=未检测到
+    var subjectRect: CGRect? = nil
 }
 
 // MARK: - 骨架连线 (COCO 17 点)
@@ -127,7 +127,7 @@ private let POSE_BONES: [(Int, Int)] = [
     (11,13),(13,15),(12,14),(14,16)
 ]
 
-// MARK: - 构图引导绘制层
+// MARK: - 构图引导绘制层（炅图风格：中央固定准星 + 主体目标圈，移动对准）
 
 final class CompositionOverlayView: UIView {
     weak var previewLayer: AVCaptureVideoPreviewLayer?
@@ -138,6 +138,10 @@ final class CompositionOverlayView: UIView {
     var pose = PoseSnapshot()
     var result = GuideResult()
     var poseTemplate: Int = 0
+
+    private let amber = UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1)
+    private let greenC = UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1)
+    private let pink = UIColor(red: 1.0, green: 0.42, blue: 0.62, alpha: 1)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -174,18 +178,8 @@ final class CompositionOverlayView: UIView {
         let br = viewPoint(CGPoint(x: 1, y: 1))
         let frameRect = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
 
-        // 未开 AI：只显示三分线网格（尊重用户开关）
-        if !aiOn {
-            drawThirds(ctx, frameRect)
-            return
-        }
-
-        // 画幅外压暗，明确"拍到的范围"
-        let dim = UIBezierPath(rect: bounds)
-        dim.append(UIBezierPath(rect: frameRect))
-        dim.usesEvenOddFillRule = true
-        UIColor.black.withAlphaComponent(0.40).setFill()
-        dim.fill()
+        // 未开 AI：纯取景，不画任何引导
+        guard aiOn else { return }
 
         // 引导线
         switch guideLine {
@@ -193,6 +187,9 @@ final class CompositionOverlayView: UIView {
         case .spiral: drawSpiral(ctx, frameRect)
         case .symmetry: drawSymmetry(ctx, frameRect)
         }
+
+        // 炅图核心：屏幕中央固定准星
+        drawReticle(ctx, frameRect)
 
         if sceneMode == .portrait {
             drawPortrait(ctx, frameRect)
@@ -206,9 +203,9 @@ final class CompositionOverlayView: UIView {
     // MARK: 引导线
 
     private func drawThirds(_ ctx: CGContext, _ r: CGRect) {
-        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.55).cgColor)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.4).cgColor)
         ctx.setLineWidth(1)
-        ctx.setLineDash(phase: 0, lengths: [6, 5])
+        ctx.setLineDash(phase: 0, lengths: [6, 6])
         let p = UIBezierPath()
         for i in 1...2 {
             let x = r.minX + r.width * CGFloat(i) / 3
@@ -225,7 +222,7 @@ final class CompositionOverlayView: UIView {
         let b: CGFloat = log(phi) / (CGFloat.pi / 2)
         let cx = r.midX, cy = r.midY
         let a = max(r.width, r.height) * 0.02
-        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.5).cgColor)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.35).cgColor)
         ctx.setLineWidth(1.5)
         let p = UIBezierPath()
         var first = true
@@ -241,37 +238,109 @@ final class CompositionOverlayView: UIView {
             t += 0.04
         }
         ctx.addPath(p.cgPath); ctx.strokePath()
-        for fx in [0.382, 0.618] {
-            for fy in [0.382, 0.618] {
-                let px = r.minX + r.width * CGFloat(fx)
-                let py = r.minY + r.height * CGFloat(fy)
-                ctx.addArc(center: CGPoint(x: px, y: py), radius: 4, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
-                ctx.strokePath()
-            }
-        }
     }
 
     private func drawSymmetry(_ ctx: CGContext, _ r: CGRect) {
-        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.6).cgColor)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.4).cgColor)
         ctx.setLineWidth(1.5)
         let p = UIBezierPath()
         p.move(to: CGPoint(x: r.midX, y: r.minY)); p.addLine(to: CGPoint(x: r.midX, y: r.maxY))
         p.move(to: CGPoint(x: r.minX, y: r.midY)); p.addLine(to: CGPoint(x: r.maxX, y: r.midY))
         ctx.addPath(p.cgPath); ctx.strokePath()
-        ctx.addArc(center: CGPoint(x: r.midX, y: r.midY), radius: 6, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
-        ctx.strokePath()
     }
 
-    // MARK: 人像：姿势影子 + 骨架 + 箭头 + 到位框
+    // MARK: 炅图核心——屏幕中央固定准星（十字 + 四个角标，类似相机对焦星）
+
+    private func drawReticle(_ ctx: CGContext, _ r: CGRect) {
+        let c = CGPoint(x: r.midX, y: r.midY)
+        let gap: CGFloat = 9      // 中心十字半长
+        let len: CGFloat = 20     // 十字总半长
+        ctx.saveGState()
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.9).cgColor)
+        ctx.setLineWidth(2)
+        ctx.setLineCap(.round)
+        let p = UIBezierPath()
+        // 上下
+        p.move(to: CGPoint(x: c.x, y: c.y - len)); p.addLine(to: CGPoint(x: c.x, y: c.y - gap))
+        p.move(to: CGPoint(x: c.x, y: c.y + gap)); p.addLine(to: CGPoint(x: c.x, y: c.y + len))
+        // 左右
+        p.move(to: CGPoint(x: c.x - len, y: c.y)); p.addLine(to: CGPoint(x: c.x - gap, y: c.y))
+        p.move(to: CGPoint(x: c.x + gap, y: c.y)); p.addLine(to: CGPoint(x: c.x + len, y: c.y))
+        ctx.addPath(p.cgPath); ctx.strokePath()
+        // 中心小点
+        ctx.setFillColor(pink.cgColor)
+        ctx.fillEllipse(in: CGRect(x: c.x - 2.5, y: c.y - 2.5, width: 5, height: 5))
+        ctx.restoreGState()
+    }
+
+    // MARK: 主体目标圈（炅图：AI 在主体上画圈，移动手机让中央准星进圈）
+
+    private func drawTargetRing(_ ctx: CGContext, _ center: CGPoint, locked: Bool, radius: CGFloat) {
+        ctx.saveGState()
+        let color = locked ? greenC : amber
+        ctx.setLineWidth(locked ? 3.5 : 2.5)
+        ctx.setStrokeColor(color.cgColor)
+        ctx.setLineDash(phase: 0, lengths: locked ? [] : [9, 7])
+        ctx.addArc(center: center, radius: radius, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
+        ctx.strokePath()
+        ctx.setLineDash(phase: 0, lengths: [])
+        // 圈内小十字（表示这里是目标点）
+        ctx.setLineWidth(1.5)
+        ctx.setStrokeColor(color.withAlphaComponent(0.8).cgColor)
+        let k: CGFloat = radius * 0.32
+        let p = UIBezierPath()
+        p.move(to: CGPoint(x: center.x - k, y: center.y)); p.addLine(to: CGPoint(x: center.x + k, y: center.y))
+        p.move(to: CGPoint(x: center.x, y: center.y - k)); p.addLine(to: CGPoint(x: center.x, y: center.y + k))
+        ctx.addPath(p.cgPath); ctx.strokePath()
+        if locked {
+            // 到位：右上方对勾
+            let cx = center.x + radius * 0.78, cy = center.y - radius * 0.78
+            ctx.setLineWidth(3)
+            ctx.setStrokeColor(greenC.cgColor)
+            let q = UIBezierPath()
+            q.move(to: CGPoint(x: cx - 8, y: cy))
+            q.addLine(to: CGPoint(x: cx - 2, y: cy + 6))
+            q.addLine(to: CGPoint(x: cx + 9, y: cy - 7))
+            ctx.addPath(q.cgPath); ctx.strokePath()
+        }
+        ctx.restoreGState()
+    }
+
+    /// 从中央准星指向主体目标圈的虚线引导（告诉用户往哪挪手机）
+    private func drawMoveHint(_ ctx: CGContext, from center: CGPoint, to target: CGPoint, radius: CGFloat) {
+        let dx = target.x - center.x, dy = target.y - center.y
+        let dist = sqrt(dx*dx + dy*dy)
+        guard dist > radius + 12 else { return }
+        let ux = dx / dist, uy = dy / dist
+        let sx = center.x + ux * 24, sy = center.y + uy * 24
+        let ex = target.x - ux * (radius + 6), ey = target.y - uy * (radius + 6)
+        ctx.saveGState()
+        ctx.setStrokeColor(amber.withAlphaComponent(0.85).cgColor)
+        ctx.setFillColor(amber.withAlphaComponent(0.85).cgColor)
+        ctx.setLineWidth(2); ctx.setLineCap(.round)
+        ctx.setLineDash(phase: 0, lengths: [6, 6])
+        ctx.move(to: CGPoint(x: sx, y: sy)); ctx.addLine(to: CGPoint(x: ex, y: ey)); ctx.strokePath()
+        ctx.setLineDash(phase: 0, lengths: [])
+        let ah: CGFloat = 14
+        let ang = atan2(ey - sy, ex - sx)
+        let p = UIBezierPath()
+        p.move(to: CGPoint(x: ex, y: ey))
+        p.addLine(to: CGPoint(x: ex - ah*cos(ang-0.5), y: ey - ah*sin(ang-0.5)))
+        p.addLine(to: CGPoint(x: ex - ah*cos(ang+0.5), y: ey - ah*sin(ang+0.5)))
+        p.close(); ctx.addPath(p.cgPath); ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    // MARK: 人像：主体目标圈套在髋中心 + 移动对准
 
     private func drawPortrait(_ ctx: CGContext, _ r: CGRect) {
-        // 姿势模板影子
+        // 姿势模板影子（可选）
         if poseTemplate > 0 && poseTemplate < POSES.count, let kps = POSES[poseTemplate] {
             ctx.saveGState()
-            ctx.setAlpha(0.55)
-            ctx.setStrokeColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
-            ctx.setLineWidth(4)
-            ctx.setLineDash(phase: 0, lengths: [9, 7])
+            ctx.setAlpha(0.5)
+            ctx.setStrokeColor(amber.cgColor)
+            ctx.setLineWidth(3)
+            ctx.setLineDash(phase: 0, lengths: [8, 7])
             let path = UIBezierPath()
             for (a, b) in POSE_BONES {
                 let pa = viewPoint(kps[a]), pb = viewPoint(kps[b])
@@ -282,188 +351,92 @@ final class CompositionOverlayView: UIView {
             ctx.restoreGState()
         }
 
-        guard pose.valid else {
-            drawTarget(ctx, result.target, locked: false)
-            return
-        }
+        guard pose.valid else { return }
 
-        // 实时骨架
-        ctx.setLineWidth(3)
-        ctx.setStrokeColor(UIColor(red: 0.31, green: 0.78, blue: 0.98, alpha: 1).cgColor)
-        let bones = UIBezierPath()
-        for (a, b) in BONES {
-            guard let pa = pose.joints[a], let pb = pose.joints[b] else { continue }
-            bones.move(to: viewPoint(pa)); bones.addLine(to: viewPoint(pb))
-        }
-        ctx.addPath(bones.cgPath); ctx.strokePath()
-        ctx.setFillColor(UIColor(red: 1.0, green: 0.52, blue: 0.38, alpha: 1).cgColor)
-        for (_, pt) in pose.joints {
-            let v = viewPoint(pt)
-            ctx.fillEllipse(in: CGRect(x: v.x - 3, y: v.y - 3, width: 6, height: 6))
-        }
-
-        // 主体中心 -> 画面中心：箭头 + 到位锁定框
         let s = viewPoint(result.subject)
-        let t = viewPoint(result.target)
+        let radius: CGFloat = max(34, min(54, bounds.width * 0.075))
+        drawTargetRing(ctx, s, locked: result.allGood, radius: radius)
         if !result.allGood {
-            drawArrow(ctx, from: s, to: t)
+            drawMoveHint(ctx, from: CGPoint(x: r.midX, y: r.midY), to: s, radius: radius)
         }
-        drawTarget(ctx, result.target, locked: result.allGood)
     }
 
-    // MARK: 风景：真实地平线 + 目标三分线 + 摆平箭头（对标炅图水平矫正）
+    // MARK: 风景：中央准星 + 目标三分线 + 摆平刻度（炅图水平矫正）
+
     private func drawScene(_ ctx: CGContext, _ r: CGRect) {
-        // 目标地平线：上三分线（炅图推荐放这里）
         let targetY = r.minY + r.height / 3
+        // 目标三分线
+        ctx.saveGState()
         ctx.setLineWidth(2)
-        ctx.setStrokeColor(UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 0.55).cgColor)
-        ctx.setLineDash(phase: 0, lengths: [6, 7])
+        ctx.setStrokeColor(greenC.withAlphaComponent(result.allGood ? 1 : 0.6).cgColor)
+        ctx.setLineDash(phase: 0, lengths: result.allGood ? [] : [6, 7])
         ctx.move(to: CGPoint(x: r.minX, y: targetY)); ctx.addLine(to: CGPoint(x: r.maxX, y: targetY)); ctx.strokePath()
         ctx.setLineDash(phase: 0, lengths: [])
+        ctx.restoreGState()
 
-        // 真实检测到的地平线：跟随画面倾斜，到位变绿加粗
         if let hy = result.horizonY {
             let y = r.minY + r.height * hy
             let tiltRad = result.horizonTilt * CGFloat.pi / 180
             let half = r.width / 2
             let dx = cos(tiltRad) * half
-            let dy = sin(tiltRad) * half   // 正=右端偏低，屏幕 y 向下
-            ctx.setLineWidth(result.allGood ? 4 : 3)
-            let lineColor = result.allGood
-                ? UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1)
-                : UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1)
-            ctx.setStrokeColor(lineColor.cgColor)
-            ctx.setLineDash(phase: 0, lengths: result.allGood ? [CGFloat]() : [11, 6])
+            let dy = sin(tiltRad) * half
+            let color = result.allGood ? greenC : amber
+            ctx.saveGState()
+            ctx.setLineWidth(result.allGood ? 4 : 2.5)
+            ctx.setStrokeColor(color.cgColor)
             ctx.move(to: CGPoint(x: r.midX - dx, y: y - dy))
-            ctx.addLine(to: CGPoint(x: r.midX + dx, y: y + dy))
-            ctx.strokePath()
-            ctx.setLineDash(phase: 0, lengths: [])
-
-            // 端点小圆点
-            ctx.setFillColor(lineColor.cgColor)
+            ctx.addLine(to: CGPoint(x: r.midX + dx, y: y + dy)); ctx.strokePath()
+            ctx.setFillColor(color.cgColor)
             ctx.fillEllipse(in: CGRect(x: r.midX - dx - 4, y: y - dy - 4, width: 8, height: 8))
             ctx.fillEllipse(in: CGRect(x: r.midX + dx - 4, y: y + dy - 4, width: 8, height: 8))
-
-            // 未到位：从真实地平线中点指向目标线的箭头 + 摆平提示
-            if !result.allGood {
-                let from = CGPoint(x: r.midX, y: y)
-                let to = CGPoint(x: r.midX, y: targetY)
-                if abs(to.y - from.y) > 16 { drawArrow(ctx, from: from, to: to) }
+            ctx.restoreGState()
+            // 竖直移动引导
+            if !result.allGood && abs(targetY - y) > 16 {
+                drawMoveHint(ctx, from: CGPoint(x: r.midX, y: y), to: CGPoint(x: r.midX, y: targetY), radius: 6)
             }
-        } else {
-            // 未检测到地平线：显示目标位提示圈
-            drawTarget(ctx, CGPoint(x: 0.5, y: 1.0/3), locked: false)
-        }
-
-        // 到位：右上角画摆平勾
-        if result.allGood {
-            let cx = r.maxX - 34, cy = r.minY + 34, rad: CGFloat = 15
-            ctx.setLineWidth(3)
-            ctx.setStrokeColor(UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1).cgColor)
-            ctx.addArc(center: CGPoint(x: cx, y: cy), radius: rad, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
-            ctx.strokePath()
-            let p = UIBezierPath()
-            p.move(to: CGPoint(x: cx - rad*0.45, y: cy))
-            p.addLine(to: CGPoint(x: cx - rad*0.1, y: cy + rad*0.4))
-            p.addLine(to: CGPoint(x: cx + rad*0.5, y: cy - rad*0.42))
-            ctx.addPath(p.cgPath); ctx.strokePath()
         }
     }
 
-    // MARK: 物品：真实主体框 + 四角标记 + 居中箭头（对标可颂主体识别）
-    private func drawObject(_ ctx: CGContext, _ r: CGRect) {
-        // 目标位（画面中心方框）
-        let t = viewPoint(result.target)
-        let side = min(r.width, r.height) * 0.5
-        let targetBox = CGRect(x: t.x - side/2, y: t.y - side/2, width: side, height: side)
-        ctx.setLineWidth(1.5)
-        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.35).cgColor)
-        ctx.setLineDash(phase: 0, lengths: [5, 6])
-        ctx.addRect(targetBox); ctx.strokePath()
-        ctx.setLineDash(phase: 0, lengths: [])
+    // MARK: 物品：主体目标圈套在显著性中心 + 移动对准
 
-        // 真实检测到的主体框
+    private func drawObject(_ ctx: CGContext, _ r: CGRect) {
+        // 目标位（画面中心方框，淡）
+        let c = CGPoint(x: r.midX, y: r.midY)
+        let side = min(r.width, r.height) * 0.46
+        ctx.saveGState()
+        ctx.setLineWidth(1.5)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.28).cgColor)
+        ctx.setLineDash(phase: 0, lengths: [5, 6])
+        ctx.addRect(CGRect(x: c.x - side/2, y: c.y - side/2, width: side, height: side)); ctx.strokePath()
+        ctx.setLineDash(phase: 0, lengths: [])
+        ctx.restoreGState()
+
         if let rect = result.subjectRect {
             let tl = viewPoint(CGPoint(x: rect.minX, y: rect.minY))
             let br = viewPoint(CGPoint(x: rect.maxX, y: rect.maxY))
             let box = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
             let good = result.allGood
-            ctx.setLineWidth(good ? 4 : 2.5)
-            ctx.setStrokeColor((good ? UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1) : UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1)).cgColor)
-            ctx.setLineDash(phase: 0, lengths: good ? [CGFloat]() : [10, 7])
+            ctx.saveGState()
+            ctx.setLineWidth(good ? 3.5 : 2.5)
+            ctx.setStrokeColor((good ? greenC : amber).cgColor)
+            ctx.setLineDash(phase: 0, lengths: good ? [] : [9, 7])
             ctx.addRect(box); ctx.strokePath()
             ctx.setLineDash(phase: 0, lengths: [])
-
-            // 四角加粗标记（像专业相机的对焦框）
-            let c: CGFloat = min(box.width, box.height) * 0.22
-            ctx.setLineWidth(3.5)
-            ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.9).cgColor)
+            // 四角对焦标
+            let corner: CGFloat = min(box.width, box.height) * 0.22
+            ctx.setLineWidth(3)
+            ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.85).cgColor)
             let corners: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
                 (box.minX, box.minY, 1, 1), (box.maxX, box.minY, -1, 1),
                 (box.minX, box.maxY, 1, -1), (box.maxX, box.maxY, -1, -1)
             ]
             for (x, y, sx, sy) in corners {
-                ctx.move(to: CGPoint(x: x + c*sx, y: y)); ctx.addLine(to: CGPoint(x: x, y: y)); ctx.addLine(to: CGPoint(x: x, y: y + c*sy)); ctx.strokePath()
+                ctx.move(to: CGPoint(x: x + corner*sx, y: y)); ctx.addLine(to: CGPoint(x: x, y: y)); ctx.addLine(to: CGPoint(x: x, y: y + corner*sy)); ctx.strokePath()
             }
-
-            // 未到位：主体中心 -> 画面中心箭头
+            ctx.restoreGState()
             if !good {
-                drawArrow(ctx, from: viewPoint(result.subject), to: t)
+                drawMoveHint(ctx, from: c, to: viewPoint(result.subject), radius: min(box.width, box.height) * 0.5)
             }
-        } else {
-            drawTarget(ctx, result.target, locked: false)
-        }
-    }
-
-    // MARK: 通用绘制
-
-    private func drawArrow(_ ctx: CGContext, from: CGPoint, to: CGPoint) {
-        let dx = to.x - from.x, dy = to.y - from.y
-        let dist = sqrt(dx*dx + dy*dy)
-        if dist < 24 { return }
-        let ux = dx / dist, uy = dy / dist
-        let gap = min(dist * 0.28, 46)
-        let sx = from.x + ux * gap, sy = from.y + uy * gap
-        let ex = to.x - ux * 26, ey = to.y - uy * 26
-        ctx.setStrokeColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
-        ctx.setFillColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
-        ctx.setLineWidth(3); ctx.setLineCap(.round)
-        ctx.setLineDash(phase: 0, lengths: [9, 7])
-        ctx.move(to: CGPoint(x: sx, y: sy)); ctx.addLine(to: CGPoint(x: ex, y: ey)); ctx.strokePath()
-        ctx.setLineDash(phase: 0, lengths: [])
-        let ah: CGFloat = max(13, min(24, bounds.width * 0.022))
-        let ang = atan2(ey - sy, ex - sx)
-        let p = UIBezierPath()
-        p.move(to: CGPoint(x: ex, y: ey))
-        p.addLine(to: CGPoint(x: ex - ah*cos(ang-0.5), y: ey - ah*sin(ang-0.5)))
-        p.addLine(to: CGPoint(x: ex - ah*cos(ang+0.5), y: ey - ah*sin(ang+0.5)))
-        p.close(); ctx.addPath(p.cgPath); ctx.fillPath()
-    }
-
-    private func drawTarget(_ ctx: CGContext, _ norm: CGPoint, locked: Bool) {
-        let c = viewPoint(norm)
-        let radius: CGFloat = max(24, min(42, bounds.width * 0.036))
-        ctx.setLineWidth(3)
-        if locked {
-            ctx.setStrokeColor(UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1).cgColor)
-            ctx.setLineDash(phase: 0, lengths: [])
-            ctx.addArc(center: c, radius: radius, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
-            ctx.strokePath()
-            let p = UIBezierPath()
-            p.move(to: CGPoint(x: c.x - radius*0.46, y: c.y))
-            p.addLine(to: CGPoint(x: c.x - radius*0.08, y: c.y + radius*0.42))
-            p.addLine(to: CGPoint(x: c.x + radius*0.52, y: c.y - radius*0.44))
-            ctx.addPath(p.cgPath); ctx.strokePath()
-        } else {
-            ctx.setStrokeColor(UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1).cgColor)
-            ctx.setLineDash(phase: 0, lengths: [7, 6])
-            ctx.addArc(center: c, radius: radius, startAngle: 0, endAngle: CGFloat.pi * 2, clockwise: false)
-            ctx.strokePath()
-            ctx.setLineDash(phase: 0, lengths: [])
-            let p = UIBezierPath()
-            p.move(to: CGPoint(x: c.x - radius*0.34, y: c.y)); p.addLine(to: CGPoint(x: c.x + radius*0.34, y: c.y))
-            p.move(to: CGPoint(x: c.x, y: c.y - radius*0.34)); p.addLine(to: CGPoint(x: c.x, y: c.y + radius*0.34))
-            ctx.addPath(p.cgPath); ctx.strokePath()
         }
     }
 }
@@ -481,7 +454,7 @@ final class ScoreRingView: UIView {
         super.init(coder: coder); commonInit()
     }
     private func commonInit() {
-        backgroundColor = UIColor.black.withAlphaComponent(0.5)
+        backgroundColor = UIColor.black.withAlphaComponent(0.45)
         layer.cornerRadius = 12
         isOpaque = false
     }
@@ -549,7 +522,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private var aiActive = false
     private var poseTemplate = 0
     private var smoothScore: Float? = nil
-    private var deviceTilt: CGFloat = 0   // 设备画面倾斜角(度)，来自重力传感器，正=右端偏低
+    private var deviceTilt: CGFloat = 0
 
     // 界面
     private let overlayView = CompositionOverlayView()
@@ -564,7 +537,14 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let shutterButton = UIButton(type: .custom)
     private var hintWorkItem: DispatchWorkItem?
 
+    // 炅图风格：顶部教程条
+    private let tutorialCard = UIView()
+    private let tutorialStep = UILabel()
+    private let tutorialTitle = UILabel()
+    private let tutorialDesc = UILabel()
+
     private let green = UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1)
+    private let pink = UIColor(red: 1.0, green: 0.42, blue: 0.62, alpha: 1)
 
     // MARK: 生命周期
 
@@ -581,12 +561,14 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer.frame = view.bounds
+        overlayView.frame = view.bounds
         shutterButton.layer.cornerRadius = shutterButton.bounds.width / 2
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         stopSession()
+        motionManager.stopDeviceMotionUpdates()
     }
 
     // MARK: 预览
@@ -599,7 +581,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         overlayView.previewLayer = previewLayer
     }
 
-    // MARK: 界面
+    // MARK: 界面（炅图相机风格）
 
     private func setupUI() {
         overlayView.frame = view.bounds
@@ -611,26 +593,53 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         flashView.isUserInteractionEnabled = false
         view.addSubview(flashView)
 
-        hintLabel.text = "点「AI构图」开始引导"
+        // 顶部教程卡（炅图：移动画面对准主体 3/4）
+        tutorialCard.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        tutorialCard.layer.cornerRadius = 14
+        tutorialCard.clipsToBounds = true
+        view.addSubview(tutorialCard)
+
+        tutorialStep.font = UIFont.boldSystemFont(ofSize: 13)
+        tutorialStep.textColor = pink
+        tutorialStep.textAlignment = .center
+        tutorialCard.addSubview(tutorialStep)
+
+        tutorialTitle.font = UIFont.boldSystemFont(ofSize: 17)
+        tutorialTitle.textColor = .white
+        tutorialTitle.textAlignment = .center
+        tutorialCard.addSubview(tutorialTitle)
+
+        tutorialDesc.font = UIFont.systemFont(ofSize: 12, weight: .medium)
+        tutorialDesc.textColor = UIColor.white.withAlphaComponent(0.72)
+        tutorialDesc.textAlignment = .center
+        tutorialDesc.numberOfLines = 2
+        tutorialCard.addSubview(tutorialDesc)
+
+        // 底部临时提示（拍照反馈等）
         hintLabel.textColor = .white
         hintLabel.font = UIFont.systemFont(ofSize: 13, weight: .medium)
         hintLabel.textAlignment = .center
-        hintLabel.backgroundColor = UIColor.black.withAlphaComponent(0.5)
+        hintLabel.backgroundColor = UIColor.black.withAlphaComponent(0.6)
         hintLabel.layer.cornerRadius = 11
         hintLabel.clipsToBounds = true
-        hintLabel.numberOfLines = 3
+        hintLabel.alpha = 0
         view.addSubview(hintLabel)
 
-        aiButton.setTitle("✦ AI构图", for: .normal)
+        // 评分环
+        view.addSubview(scoreView)
+
+        // 按钮（炅图风格文案）
+        aiButton.setTitle("✦ 人像构图", for: .normal)
         modeButton.setTitle("👤 人像", for: .normal)
         guideButton.setTitle("⊞ 三分线", for: .normal)
         poseButton.setTitle("🕺 姿势:关", for: .normal)
         flipButton.setTitle("🔄 翻转", for: .normal)
-        styleButton(aiButton)
-        styleButton(modeButton)
-        styleButton(guideButton)
-        styleButton(poseButton)
-        styleButton(flipButton)
+
+        styleChipButton(aiButton, active: false)
+        styleChipButton(modeButton, active: false)
+        styleChipButton(guideButton, active: false)
+        styleChipButton(poseButton, active: false)
+        styleChipButton(flipButton, active: false)
 
         aiButton.addTarget(self, action: #selector(toggleAI), for: .touchUpInside)
         modeButton.addTarget(self, action: #selector(toggleMode), for: .touchUpInside)
@@ -638,61 +647,109 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         poseButton.addTarget(self, action: #selector(cyclePose), for: .touchUpInside)
         flipButton.addTarget(self, action: #selector(flip), for: .touchUpInside)
 
+        // 快门（大白圆）
         shutterButton.backgroundColor = .white
-        shutterButton.layer.borderWidth = 4
-        shutterButton.layer.borderColor = UIColor.white.withAlphaComponent(0.9).cgColor
+        shutterButton.layer.borderWidth = 5
+        shutterButton.layer.borderColor = UIColor.white.withAlphaComponent(0.35).cgColor
         shutterButton.addTarget(self, action: #selector(shutterDown), for: .touchDown)
         shutterButton.addTarget(self, action: #selector(shutterUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
         shutterButton.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
 
-        let row1 = UIStackView(arrangedSubviews: [aiButton, modeButton, guideButton])
-        row1.axis = .horizontal; row1.distribution = .fillEqually; row1.spacing = 8
-        let row2 = UIStackView(arrangedSubviews: [poseButton, flipButton])
-        row2.axis = .horizontal; row2.distribution = .fillEqually; row2.spacing = 8
-        let spacer = UIView()
-        let row3 = UIStackView(arrangedSubviews: [spacer, shutterButton, spacer])
-        row3.axis = .horizontal; row3.distribution = .equalCentering; row3.alignment = .center
+        // 布局：顶部教程 + 评分
+        tutorialCard.translatesAutoresizingMaskIntoConstraints = false
+        tutorialStep.translatesAutoresizingMaskIntoConstraints = false
+        tutorialTitle.translatesAutoresizingMaskIntoConstraints = false
+        tutorialDesc.translatesAutoresizingMaskIntoConstraints = false
+        scoreView.translatesAutoresizingMaskIntoConstraints = false
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        [row1, row2, row3, scoreView].forEach {
+        let pad: CGFloat = 20
+        NSLayoutConstraint.activate([
+            tutorialCard.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            tutorialCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 26),
+            tutorialCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -96),
+            tutorialCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 84),
+
+            tutorialStep.topAnchor.constraint(equalTo: tutorialCard.topAnchor, constant: 10),
+            tutorialStep.leadingAnchor.constraint(equalTo: tutorialCard.leadingAnchor, constant: 12),
+            tutorialStep.trailingAnchor.constraint(equalTo: tutorialCard.trailingAnchor, constant: -12),
+
+            tutorialTitle.topAnchor.constraint(equalTo: tutorialStep.bottomAnchor, constant: 3),
+            tutorialTitle.leadingAnchor.constraint(equalTo: tutorialCard.leadingAnchor, constant: 12),
+            tutorialTitle.trailingAnchor.constraint(equalTo: tutorialCard.trailingAnchor, constant: -12),
+
+            tutorialDesc.topAnchor.constraint(equalTo: tutorialTitle.bottomAnchor, constant: 4),
+            tutorialDesc.leadingAnchor.constraint(equalTo: tutorialCard.leadingAnchor, constant: 12),
+            tutorialDesc.trailingAnchor.constraint(equalTo: tutorialCard.trailingAnchor, constant: -12),
+            tutorialDesc.bottomAnchor.constraint(equalTo: tutorialCard.bottomAnchor, constant: -10),
+
+            scoreView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            scoreView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: pad),
+            scoreView.widthAnchor.constraint(equalToConstant: 64),
+            scoreView.heightAnchor.constraint(equalToConstant: 76),
+
+            hintLabel.bottomAnchor.constraint(equalTo: shutterButton.topAnchor, constant: -64),
+            hintLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            hintLabel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.9)
+        ])
+
+        // 底部：第一行功能按钮 + 第二行模式切换 + 快门
+        let row1 = UIStackView(arrangedSubviews: [poseButton, guideButton, flipButton])
+        row1.axis = .horizontal; row1.distribution = .fillEqually; row1.spacing = 10
+
+        let row2 = UIStackView(arrangedSubviews: [aiButton, modeButton])
+        row2.axis = .horizontal; row2.distribution = .fillEqually; row2.spacing = 10
+
+        let spacerL = UIView(), spacerR = UIView()
+        let shutterRow = UIStackView(arrangedSubviews: [spacerL, shutterButton, spacerR])
+        shutterRow.axis = .horizontal; shutterRow.distribution = .equalCentering; shutterRow.alignment = .center
+
+        [row1, row2, shutterRow].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview($0)
         }
 
-        let pad: CGFloat = 20
         NSLayoutConstraint.activate([
-            hintLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            hintLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: pad),
-            hintLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -pad),
-            hintLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
-
-            scoreView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            scoreView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: pad),
-            scoreView.widthAnchor.constraint(equalToConstant: 66),
-            scoreView.heightAnchor.constraint(equalToConstant: 78),
-
-            row1.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: pad),
-            row1.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -pad),
-            row1.bottomAnchor.constraint(equalTo: row2.topAnchor, constant: -8),
+            shutterRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: pad),
+            shutterRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -pad),
+            shutterRow.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
+            spacerL.widthAnchor.constraint(equalTo: shutterButton.widthAnchor),
+            spacerR.widthAnchor.constraint(equalTo: shutterButton.widthAnchor),
+            shutterButton.widthAnchor.constraint(equalToConstant: 74),
+            shutterButton.heightAnchor.constraint(equalToConstant: 74),
 
             row2.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: pad),
             row2.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -pad),
-            row2.bottomAnchor.constraint(equalTo: row3.topAnchor, constant: -12),
+            row2.bottomAnchor.constraint(equalTo: shutterRow.topAnchor, constant: -16),
 
-            row3.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: pad),
-            row3.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -pad),
-            row3.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -18),
-            shutterButton.widthAnchor.constraint(equalToConstant: 72),
-            shutterButton.heightAnchor.constraint(equalToConstant: 72)
+            row1.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: pad),
+            row1.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -pad),
+            row1.bottomAnchor.constraint(equalTo: row2.topAnchor, constant: -10)
         ])
-        refreshHint()
+
+        refreshTutorial()
     }
 
-    private func styleButton(_ button: UIButton) {
-        button.backgroundColor = UIColor.black.withAlphaComponent(0.5)
-        button.setTitleColor(.white, for: .normal)
+    private func styleChipButton(_ button: UIButton, active: Bool) {
+        button.backgroundColor = active ? pink.withAlphaComponent(0.9) : UIColor.black.withAlphaComponent(0.5)
+        button.setTitleColor(active ? .black : .white, for: .normal)
         button.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
-        button.layer.cornerRadius = 18
-        button.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        button.layer.cornerRadius = 19
+        button.heightAnchor.constraint(equalToConstant: 40).isActive = true
+    }
+
+    private func refreshChips() {
+        aiButton.backgroundColor = aiActive ? pink.withAlphaComponent(0.92) : UIColor.black.withAlphaComponent(0.5)
+        aiButton.setTitleColor(aiActive ? .black : .white, for: .normal)
+        aiButton.setTitle(aiActive ? "✦ 引导中" : "✦ 人像构图", for: .normal)
+
+        let modeOn = aiActive
+        modeButton.backgroundColor = modeOn ? green.withAlphaComponent(0.85) : UIColor.black.withAlphaComponent(0.5)
+        modeButton.setTitleColor(modeOn ? .black : .white, for: .normal)
+
+        poseButton.backgroundColor = poseTemplate > 0 ? green.withAlphaComponent(0.4) : UIColor.black.withAlphaComponent(0.5)
+        guideButton.backgroundColor = UIColor.black.withAlphaComponent(0.5)
+        flipButton.backgroundColor = UIColor.black.withAlphaComponent(0.5)
     }
 
     // MARK: 交互
@@ -700,10 +757,11 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     @objc private func toggleAI() {
         aiActive = !aiActive
         smoothScore = nil
-        aiButton.backgroundColor = aiActive ? green.withAlphaComponent(0.85) : UIColor.black.withAlphaComponent(0.5)
+        scoreView.score = nil
         overlayView.aiOn = aiActive
-        if !aiActive { overlayView.pose = PoseSnapshot(); scoreView.score = nil }
-        refreshHint()
+        if !aiActive { overlayView.pose = PoseSnapshot(); overlayView.result = GuideResult() }
+        refreshChips()
+        refreshTutorial()
     }
 
     @objc private func toggleMode() {
@@ -715,7 +773,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         overlayView.sceneMode = sceneMode
         overlayView.result = GuideResult()
         overlayView.setNeedsDisplay()
-        refreshHint()
+        refreshTutorial()
     }
 
     @objc private func cycleGuide() {
@@ -754,27 +812,39 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         capturePhoto()
     }
 
-    // MARK: 提示文案
+    // MARK: 提示文案（炅图风格教程卡）
 
     private func showHint(_ text: String) {
         hintWorkItem?.cancel()
         hintLabel.text = text
+        hintLabel.alpha = 1
         let item = DispatchWorkItem { [weak self] in
-            self?.refreshHint()
+            UIView.animate(withDuration: 0.25) { self?.hintLabel.alpha = 0 }
         }
         hintWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: item)
     }
 
-    private func refreshHint() {
+    private func refreshTutorial() {
         if !aiActive {
-            hintLabel.text = "✦ 点「AI构图」开始引导"
+            tutorialStep.text = "准备"
+            tutorialTitle.text = "✦ 点「人像构图」开始"
+            tutorialDesc.text = "开启后，移动手机让中央准星进圈"
             return
         }
         switch sceneMode {
-        case .portrait: hintLabel.text = "站进画面，AI 会指引你移动"
-        case .scene: hintLabel.text = "🏞 把地平线放在三分线，保持手机水平"
-        case .object: hintLabel.text = "🖍 把主体放进方框，留白、背景干净"
+        case .portrait:
+            tutorialStep.text = "人像 · 对准主体"
+            tutorialTitle.text = "移动画面对准主体"
+            tutorialDesc.text = "转动手机，让中央准星进入人物圈"
+        case .scene:
+            tutorialStep.text = "风景 · 摆平对齐"
+            tutorialTitle.text = "把地平线放上三分线"
+            tutorialDesc.text = "保持手机水平，绿虚线为目标位"
+        case .object:
+            tutorialStep.text = "物品 · 对准主体"
+            tutorialTitle.text = "移动画面对准物品"
+            tutorialDesc.text = "转动手机，让准星进入主体框"
         }
     }
 
@@ -807,7 +877,8 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             if !self.isSessionConfigured {
                 if self.session.canAddOutput(self.photoOutput) {
                     self.session.addOutput(self.photoOutput)
-                    self.photoOutput.maxPhotoQualityPrioritization = .quality
+                    // 不强制 .quality，避免高分辨率拍照内存峰值导致老设备闪退
+                    self.photoOutput.maxPhotoQualityPrioritization = .balanced
                 }
                 if self.session.canAddOutput(self.videoOutput) {
                     self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
@@ -823,7 +894,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
                 self.session.addInput(input)
                 self.currentInput = input
             }
-            // 输出连接方向固定竖屏（老 API，避免用 iOS17 的 previewLayer.connection）
+            // 输出连接方向固定竖屏（用 output 的老 API，避开 iOS17 才有的预览层连接属性）
             if let conn = self.videoOutput.connection(with: .video) {
                 if conn.isVideoOrientationSupported { conn.videoOrientation = .portrait }
             }
@@ -887,10 +958,19 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
                 self.scoreView.score = nil
                 self.smoothScore = nil
             }
-            var text = result.line1
-            if !result.line2.isEmpty { text += "\n" + result.line2 }
-            if !result.line3.isEmpty { text += "\n" + result.line3 }
-            self.hintLabel.text = text
+            // 炅图教程卡：步骤 + 主标题 + 描述
+            self.tutorialStep.text = String(format: "%@ %d/4", stepPrefix(), result.allGood ? 4 : (result.subject.x == 0.5 && result.subject.y == 0.5 ? 1 : 3))
+            self.tutorialTitle.text = result.line1
+            self.tutorialDesc.text = result.line2
+            self.tutorialStep.textColor = result.allGood ? self.green : self.pink
+        }
+    }
+
+    private func stepPrefix() -> String {
+        switch sceneMode {
+        case .portrait: return "对准主体"
+        case .scene: return "摆平对齐"
+        case .object: return "对准物品"
         }
     }
 
@@ -903,7 +983,6 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             publish(GuideResult())
             return
         }
-        // Vision 坐标：原点左下、y 向上。转成左上原点归一化坐标
         var snap = PoseSnapshot()
         snap.valid = true
         if let dict = try? observation.recognizedPoints(.all) {
@@ -916,7 +995,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         publish(evaluate(pose: snap), pose: snap)
     }
 
-    // MARK: 风景：重力传感器摆平（不需要 Vision，读设备倾角即可）
+    // MARK: 风景：重力传感器摆平
     private func detectScene() {
         publish(evaluateScene(tilt: deviceTilt))
     }
@@ -931,13 +1010,12 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             publish(GuideResult())
             return
         }
-        // Vision boundingBox 原点在左下，转左上原点归一化
         let bb = salient.boundingBox
         let rect = CGRect(x: bb.minX, y: 1 - bb.maxY, width: bb.width, height: bb.height)
         publish(evaluateObject(rect: rect))
     }
 
-    // MARK: 构图判断（逻辑与网页版一致）
+    // MARK: 构图判断
 
     private func evaluate(pose p: PoseSnapshot) -> GuideResult {
         var r = GuideResult()
@@ -945,58 +1023,50 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
               let lh = p.joints[.leftHip], let rh = p.joints[.rightHip],
               let ls = p.joints[.leftShoulder], let rs = p.joints[.rightShoulder] else {
             r.line1 = "未检测到人物，站进画面"
+            r.line2 = "让整个人进入取景框"
             return r
         }
 
         let hx = (lh.x + rh.x) / 2
         let hy = (lh.y + rh.y) / 2
         let noseY = nose.y
-        let bodyH = hy - noseY       // 头到髋，反映远近
+        let bodyH = hy - noseY
 
         r.subject = CGPoint(x: hx, y: hy)
         r.target = CGPoint(x: 0.5, y: 0.5)
 
-        // ① 水平居中
+        // ① 水平居中（准星进圈）
         var goodH = false
-        if hx < 1.0/3 { r.line1 = "人物偏左 → 手机向左移" }
-        else if hx > 2.0/3 { r.line1 = "人物偏右 → 手机向右移" }
-        else { r.line1 = "水平居中，很好"; goodH = true }
+        if hx < 0.40 { r.line1 = "人物偏左 → 手机向左移" }
+        else if hx > 0.60 { r.line1 = "人物偏右 → 手机向右移" }
+        else { r.line1 = "水平居中"; goodH = true }
 
         // ② 远近
         var goodD = false
-        var distText = ""
-        if bodyH < 0.18 { distText = "人有点远，靠近一点" }
-        else if bodyH > 0.55 { distText = "人有点近，退后一点" }
-        else { distText = "距离合适"; goodD = true }
+        if bodyH < 0.18 { r.line2 = "人有点远，靠近一点" }
+        else if bodyH > 0.55 { r.line2 = "人有点近，退后一点" }
+        else { r.line2 = "距离合适"; goodD = true }
 
         // ③ 机位高低
         var goodV = false
-        var vText = ""
-        if noseY < 0.25 { vText = "头偏上，手机抬高一点" }
-        else if noseY > 0.45 { vText = "头偏下，手机放低一点" }
-        else { vText = "机位高度合适"; goodV = true }
+        if noseY < 0.25 { r.line3 = "头偏上，手机抬高一点" }
+        else if noseY > 0.45 { r.line3 = "头偏下，手机放低一点" }
+        else { r.line3 = "机位高度合适"; goodV = true }
 
-        r.line2 = distText
-        r.line3 = vText
-        r.line1Good = goodH
-        r.line2Good = goodD
-        r.line3Good = goodV
+        r.line1Good = goodH; r.line2Good = goodD; r.line3Good = goodV
         r.allGood = goodH && goodD && goodV
         if r.allGood {
             r.line1 = "✓ 构图到位，可以拍"
-            r.line2 = ""
-            r.line3 = "保持住"
+            r.line2 = "准星已进圈，保持住"
+            r.line3 = ""
         }
 
-        // 四维度美学评分
-        let sC = band(hx, 1.0/3, 2.0/3, 0.10)
+        let sC = band(hx, 0.40, 0.60, 0.10)
         let sD = band(bodyH, 0.18, 0.55, 0.05)
         let sA = band(noseY, 0.25, 0.45, 0.06)
         var sT: CGFloat = 1
         let dx = abs(rs.x - ls.x)
-        if dx > 0.001 {
-            sT = band(abs(rs.y - ls.y) / dx, 0, 0.12, 0.10)
-        }
+        if dx > 0.001 { sT = band(abs(rs.y - ls.y) / dx, 0, 0.12, 0.10) }
         let weighted = 0.28*sC + 0.27*sD + 0.25*sA + 0.20*sT
         let worst = min(sC, sD, sA, sT)
         let score = weighted * (0.55 + 0.45*worst) * 100
@@ -1004,44 +1074,29 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         return r
     }
 
-    // MARK: 风景构图判断：摆平优先 + 地平线落在上三分线
     private func evaluateScene(tilt: CGFloat) -> GuideResult {
         var r = GuideResult()
         let a = abs(tilt)
-        let flat = a <= 3          // 3° 以内视为端平
+        let flat = a <= 3
 
-        // ① 摆平（炅图核心的水平矫正）
         var goodFlat = false
-        if tilt > 3 {
-            r.line1 = "画面右低 ↻ 手机向左转一点摆平"
-        } else if tilt < -3 {
-            r.line1 = "画面左低 ↺ 手机向右转一点摆平"
-        } else {
-            r.line1 = "✓ 端平了"
-            goodFlat = true
-        }
+        if tilt > 3 { r.line1 = "画面右低 ↻ 手机向左转摆平" }
+        else if tilt < -3 { r.line1 = "画面左低 ↺ 手机向右转摆平" }
+        else { r.line1 = "✓ 端平了"; goodFlat = true }
 
-        // ② 地平线位置：无图像地平线时，用三分线作为目标引导，提示用户对准
-        r.line2 = "把地平线对齐上方的绿虚线"
+        r.line2 = "把地平线对齐上方绿虚线"
         r.horizonY = 1.0 / 3
         r.horizonTilt = tilt
-
         r.line3 = goodFlat ? "保持住，可以拍" : "先摆平手机"
-        r.line1Good = goodFlat
-        r.line2Good = goodFlat
-        r.line3Good = goodFlat
+        r.line1Good = goodFlat; r.line2Good = goodFlat; r.line3Good = goodFlat
         r.allGood = goodFlat
-        if goodFlat {
-            r.line1 = "✓ 水平到位，对齐地平线即可拍"
-        }
+        if goodFlat { r.line1 = "✓ 水平到位，对齐地平线即可拍" }
 
-        // 评分：摆平为主
         let sFlat = band(a, 0, 3, 5)
         r.score = Int(max(0, min(100, sFlat * 100)))
         return r
     }
 
-    // MARK: 物品构图判断：主体居中 + 占比合适（对标可颂主体识别）
     private func evaluateObject(rect: CGRect) -> GuideResult {
         var r = GuideResult()
         let cx = rect.midX, cy = rect.midY
@@ -1050,40 +1105,30 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         r.subject = CGPoint(x: cx, y: cy)
         r.target = CGPoint(x: 0.5, y: 0.5)
 
-        // ① 水平居中
         var goodH = false
-        if cx < 0.38 { r.line1 = "主体偏左 → 手机向左移" }
-        else if cx > 0.62 { r.line1 = "主体偏右 → 手机向右移" }
+        if cx < 0.40 { r.line1 = "主体偏左 → 手机向左移" }
+        else if cx > 0.60 { r.line1 = "主体偏右 → 手机向右移" }
         else { r.line1 = "✓ 主体水平居中"; goodH = true }
 
-        // ② 占比（太小主体不清，太满没有留白）
         var goodSize = false
-        var sizeText = ""
-        if area < 0.10 { sizeText = "主体偏小，靠近一点" }
-        else if area > 0.55 { sizeText = "主体太满，退后留点空间" }
-        else { sizeText = "主体大小合适"; goodSize = true }
+        if area < 0.10 { r.line2 = "主体偏小，靠近一点" }
+        else if area > 0.55 { r.line2 = "主体太满，退后留点空间" }
+        else { r.line2 = "主体大小合适"; goodSize = true }
 
-        // ③ 垂直位置（主体落在中线附近）
         var goodV = false
-        var vText = ""
-        if cy < 0.30 { vText = "主体偏上，镜头略抬高" }
-        else if cy > 0.70 { vText = "主体偏下，镜头略放低" }
-        else { vText = "上下位置合适"; goodV = true }
+        if cy < 0.30 { r.line3 = "主体偏上，镜头略抬高" }
+        else if cy > 0.70 { r.line3 = "主体偏下，镜头略放低" }
+        else { r.line3 = "上下位置合适"; goodV = true }
 
-        r.line2 = sizeText
-        r.line3 = vText
-        r.line1Good = goodH
-        r.line2Good = goodSize
-        r.line3Good = goodV
+        r.line1Good = goodH; r.line2Good = goodSize; r.line3Good = goodV
         r.allGood = goodH && goodSize && goodV
         if r.allGood {
             r.line1 = "✓ 构图到位，可以拍"
-            r.line2 = ""
-            r.line3 = "主体居中、留白合适"
+            r.line2 = "准星已进主体框，保持住"
+            r.line3 = ""
         }
 
-        // 三维度评分
-        let sC = band(cx, 0.38, 0.62, 0.10)
+        let sC = band(cx, 0.40, 0.60, 0.10)
         let sS = band(area, 0.10, 0.55, 0.06)
         let sV = band(cy, 0.30, 0.70, 0.10)
         let weighted = 0.40*sC + 0.32*sS + 0.28*sV
@@ -1093,13 +1138,11 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         return r
     }
 
-    // MARK: 设备姿态：重力传感器驱动风景模式摆平
     private func startMotion() {
         guard motionManager.isDeviceMotionAvailable else { return }
         motionManager.deviceMotionUpdateInterval = 1.0 / 30.0
         motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
             guard let self = self, let m = motion else { return }
-            // 画面绕光轴的倾斜角：重力在屏幕平面的投影
             let g = m.gravity
             let rad = atan2(Double(g.x), Double(-g.y))
             self.deviceTilt = CGFloat(rad * 180.0 / Double.pi)
@@ -1112,17 +1155,14 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         return exp(-0.5 * pow(d / falloff, CGFloat(2)))
     }
 
-    // MARK: 拍照
+    // MARK: 拍照（防闪退：不设 flashMode、不强制最高画质、系统相册直接写入）
 
     private func capturePhoto() {
         sessionQueue.async { [weak self] in
             guard let self = self, self.session.isRunning, !self.isCapturing else { return }
             self.isCapturing = true
             let settings = AVCapturePhotoSettings()
-            settings.flashMode = .off
-            if self.photoOutput.maxPhotoQualityPrioritization == .quality {
-                settings.photoQualityPrioritization = .quality
-            }
+            // 不主动设置 flashMode：前置无闪光灯的设备上设置它会崩溃
             self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
     }
@@ -1137,21 +1177,16 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             DispatchQueue.main.async { self.showHint("照片处理失败") }
             return
         }
-        saveToLibrary(image)
+        // 用系统相册直接写入：无需再次请求权限，避免授权回调竞态
+        UIImageWriteToSavedPhotosAlbum(image, self, #selector(image(_:didFinishSavingWithError:contextInfo:)), nil)
     }
 
-    private func saveToLibrary(_ image: UIImage) {
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
-            guard status == .authorized || status == .limited else {
-                DispatchQueue.main.async { self?.showHint("没有相册写入权限，请在设置中允许") }
-                return
-            }
-            PHPhotoLibrary.shared().performChanges({
-                PHAssetChangeRequest.creationRequestForAsset(from: image)
-            }) { success, _ in
-                DispatchQueue.main.async {
-                    self?.showHint(success ? "✓ 已保存到相册" : "保存失败，请稍后重试")
-                }
+    @objc private func image(_ image: UIImage, didFinishSavingWithError error: Error?, contextInfo: UnsafeRawPointer?) {
+        DispatchQueue.main.async {
+            if error == nil {
+                self.showHint("✓ 已保存到相册")
+            } else {
+                self.showHint("没有相册权限，请在设置中允许")
             }
         }
     }
