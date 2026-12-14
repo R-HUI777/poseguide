@@ -347,7 +347,7 @@ final class CompositionOverlayView: UIView {
         p.move(to: CGPoint(x: ex, y: ey))
         p.addLine(to: CGPoint(x: ex - ah*cos(ang-0.5), y: ey - ah*sin(ang-0.5)))
         p.addLine(to: CGPoint(x: ex - ah*cos(ang+0.5), y: ey - ah*sin(ang+0.5)))
-        p.closePath(); ctx.addPath(p.cgPath); ctx.fillPath()
+        p.close(); ctx.addPath(p.cgPath); ctx.fillPath()
     }
 
     private func drawTarget(_ ctx: CGContext, _ norm: CGPoint, locked: Bool) {
