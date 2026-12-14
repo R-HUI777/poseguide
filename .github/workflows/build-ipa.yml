@@ -2,10 +2,15 @@ name: Build TrollStore IPA
 on: workflow_dispatch
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
     - uses: actions/checkout@v4
-    - run: brew install xcodegen ldid
+    - name: Install build tools
+      run: |
+        brew unlink openssl@1.1 2>/dev/null || true
+        brew install xcodegen ldid || true
+        command -v xcodegen
+        command -v ldid
     - run: xcodegen generate
     - run: xcodebuild -project PoseGuide.xcodeproj -scheme PoseGuide -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$PWD/build/PoseGuide.xcarchive" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" archive
     - run: |
