@@ -19,14 +19,12 @@ final class CrashLogger {
     }
 
     func install() {
+        // 只捕获 Objective-C 异常。signal 捕获器在部分 TrollStore 环境会干扰启动，已移除。
         NSSetUncaughtExceptionHandler { ex in
             let reason = ex.reason ?? "未知异常"
             let top = ex.callStackSymbols.prefix(10).joined(separator: "\n")
             CrashLogger.shared.write("原因: \(reason)\n调用栈:\n\(top)")
         }
-        signal(SIGABRT) { _ in CrashLogger.shared.write("SIGABRT（异常终止）") }
-        signal(SIGSEGV) { _ in CrashLogger.shared.write("SIGSEGV（内存访问错误）") }
-        signal(SIGILL)  { _ in CrashLogger.shared.write("SIGILL（非法指令，可能是设备不支持的 API）") }
     }
 
     fileprivate func write(_ text: String) {
@@ -56,8 +54,55 @@ struct PoseGuideApp: App {
     }
     var body: some Scene {
         WindowGroup {
-            CameraView().ignoresSafeArea()
+            DiagnosticView()
         }
+    }
+}
+
+/// 诊断首页：先确认 App 本身能启动；点按钮才进相机，崩溃原因回首页可见
+struct DiagnosticView: View {
+    @State private var crashText: String? = nil
+    @State private var showCamera = false
+
+    var body: some View {
+        ZStack {
+            Color(red: 0.07, green: 0.07, blue: 0.09).ignoresSafeArea(.all)
+            VStack(spacing: 18) {
+                Text("构图教练").font(.largeTitle).fontWeight(.bold).foregroundColor(.white)
+                Text("诊断模式 · 点下面按钮进相机").font(.subheadline).foregroundColor(.gray)
+
+                if let t = crashText {
+                    ScrollView {
+                        Text("上次闪退原因：\n\(t)")
+                            .font(.caption).foregroundColor(.red)
+                            .padding()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.white.opacity(0.08))
+                            .cornerRadius(10)
+                    }
+                    .frame(maxHeight: 220)
+                }
+
+                Button {
+                    showCamera = true
+                } label: {
+                    Text("打开相机")
+                        .font(.headline).foregroundColor(.white)
+                        .padding(.horizontal, 36).padding(.vertical, 14)
+                        .background(Color(red: 1.0, green: 0.42, blue: 0.62))
+                        .cornerRadius(24)
+                }
+                .fullScreenCover(isPresented: $showCamera) {
+                    CameraView().ignoresSafeArea()
+                }
+
+                Text("闪退后重开这个页面，会显示上次崩溃原因。截图发我。")
+                    .font(.caption).foregroundColor(.gray)
+                    .multilineTextAlignment(.center).padding(.horizontal)
+            }
+            .padding()
+        }
+        .onAppear { crashText = CrashLogger.shared.consume() }
     }
 }
 
