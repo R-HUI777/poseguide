@@ -25,6 +25,7 @@ struct DiagnosticView: View {
             Color(red: 0.07, green: 0.07, blue: 0.09).ignoresSafeArea(.all)
             VStack(spacing: 18) {
                 Text("构图教练").font(.largeTitle).fontWeight(.bold).foregroundColor(.white)
+                Text("新版 v7 · 12/14").font(.caption).fontWeight(.bold).foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.34))
                 Text("启动成功 · 点下面按钮进相机").font(.subheadline).foregroundColor(.gray)
 
                 Button {
