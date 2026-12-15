@@ -20,6 +20,7 @@ targets:
       GENERATE_INFOPLIST_FILE: YES
       INFOPLIST_KEY_CFBundleDisplayName: "构图教练"
       INFOPLIST_KEY_NSCameraUsageDescription: "需要使用相机进行实时构图引导"
+      INFOPLIST_KEY_NSMicrophoneUsageDescription: "需要使用麦克风录制视频声音"
       INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "需要读取相册，在相机底部显示最近一张照片"
       INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "需要保存到相册，方便你留存拍好的照片"
       INFOPLIST_KEY_UILaunchScreen_Generation: YES
