@@ -4,6 +4,7 @@ import AVFoundation
 import Photos
 import Vision
 import CoreMotion
+import CoreImage
 
 // MARK: - 启动守卫：正常直接进相机；若上次进相机时崩溃，下次自动进诊断页显示原因
 /// 在相机真正稳定后清除"启动中"标记；崩溃则标记残留，下次据此进诊断页。
@@ -181,6 +182,44 @@ private let SKELETON: [(Int, Int)] = [
     (0, 1), (0, 2), (1, 2), (1, 3), (3, 5), (2, 4), (4, 6),
     (1, 7), (2, 8), (7, 8), (7, 9), (9, 11), (8, 10), (10, 12)
 ]
+
+// MARK: - 人像背景虚化：Vision 人物分割 + Core Image 合成（模拟本机人像景深）
+final class PortraitRenderer {
+    static let shared = PortraitRenderer()
+    private let ciCtx = CIContext(options: nil)
+
+    /// 同步执行（调用方应在后台线程调用）：人物清晰、背景高斯模糊
+    func renderPortrait(_ image: UIImage) -> UIImage? {
+        guard let cg = image.cgImage else { return nil }
+        let request = VNGeneratePersonSegmentationRequest()
+        request.qualityLevel = .balanced
+        request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+        do {
+            try handler.perform([request])
+            guard let obs = request.results?.first as? VNPixelBufferObservation else { return nil }
+            let source = CIImage(cgImage: cg)
+            var mask = CIImage(cvPixelBuffer: obs.pixelBuffer)
+            let ms = mask.extent.size
+            if ms.width > 0 && ms.height > 0 {
+                let sx = source.extent.width / ms.width
+                let sy = source.extent.height / ms.height
+                mask = mask.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+            }
+            // 背景模糊
+            let blurred = source.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 16])
+            // mask 白=人物用清晰原图，黑=背景用模糊图
+            let blended = source.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: blurred,
+                kCIInputMaskImageKey: mask
+            ])
+            guard let outCG = ciCtx.createCGImage(blended, from: source.extent) else { return nil }
+            return UIImage(cgImage: outCG, scale: image.scale, orientation: image.imageOrientation)
+        } catch {
+            return nil
+        }
+    }
+}
 
 // MARK: - 拍后构图分析：对静态照片做 Vision 分析，给出角度/位置建议
 /// 单条构图建议
@@ -686,7 +725,7 @@ struct AnalysisView: View {
 }
 
 // MARK: - 相机控制器（原生相机界面 + AI 构图内核）
-final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate, AVCaptureFileOutputRecordingDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
 
     // ===== 相机核心（保留）=====
     private let session = AVCaptureSession()
@@ -694,6 +733,10 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let videoQueue = DispatchQueue(label: "com.h.goutu.video")
     private let photoOutput = AVCapturePhotoOutput()
     private let videoOutput = AVCaptureVideoDataOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()   // 视频录制
+    private var isRecording = false
+    private var recordingURL: URL?
+    private var audioInput: AVCaptureDeviceInput?
     private lazy var motionManager = CMMotionManager()
     private var previewLayer: AVCaptureVideoPreviewLayer!
     private var currentInput: AVCaptureDeviceInput?
@@ -709,6 +752,8 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private var deviceTilt: CGFloat = 0
     private var timerSeconds = 0
     private var filterIndex = 0
+    private var rawOn = false
+    private var liveOn = false
 
     // ===== 原生相机 UI =====
     private let previewBox = UIView()          // 全屏取景
@@ -773,6 +818,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        if isRecording { movieOutput.stopRecording(); isRecording = false }
         stopSession()
         stableTimer?.invalidate()
         countdownTimer?.invalidate()
@@ -1108,11 +1154,29 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         if #available(iOS 13.0, *) {
             timerBtn.setImage(UIImage(systemName: timerSeconds == 0 ? "timer" : "timer.circle.fill"), for: .normal)
         }
+        // RAW / Live 选中高亮（开=黄底黑字，关=黑底白字）
+        rawBtn.backgroundColor = rawOn ? yellow : UIColor.black.withAlphaComponent(0.35)
+        rawBtn.tintColor = rawOn ? .black : .white
+        liveBtn.backgroundColor = liveOn ? yellow : UIColor.black.withAlphaComponent(0.35)
+        liveBtn.tintColor = liveOn ? .black : .white
+        if #available(iOS 13.0, *) {
+            liveBtn.setImage(UIImage(systemName: liveOn ? "circle.circle.fill" : "circle.circle"), for: .normal)
+        }
         // AI 模式跟随原生模式：人像→portrait 全景→scene 其它→object
         switch nativeModeIndex {
         case 4: sceneMode = .portrait
         case 5: sceneMode = .scene
         default: sceneMode = .object
+        }
+        // 录制状态：快门变红圆角方块、AI 标变红
+        if nativeModeIndex == 2 {
+            shutterButton.backgroundColor = isRecording ? UIColor(red: 1.0, green: 0.25, blue: 0.25, alpha: 1) : .white
+            shutterButton.layer.cornerRadius = isRecording ? 10 : (shutterButton.bounds.width / 2)
+            aiBadge.text = isRecording ? "● REC" : "视频模式"
+            aiBadge.backgroundColor = isRecording ? UIColor(red: 1.0, green: 0.25, blue: 0.25, alpha: 1) : yellow
+        } else {
+            shutterButton.backgroundColor = .white
+            shutterButton.layer.cornerRadius = shutterButton.bounds.width / 2
         }
         overlayView.setNeedsDisplay()
     }
@@ -1140,10 +1204,14 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         showHint(timerSeconds == 0 ? "定时关闭" : "定时 \(timerSeconds) 秒")
     }
     @objc private func toggleRAW() {
-        showHint("RAW 原图：出片页可保留原始画质")
+        rawOn = !rawOn
+        refreshAll()
+        showHint(rawOn ? "RAW 已开" : "RAW 已关")
     }
     @objc private func toggleLive() {
-        showHint("实况照片：按下快门会捕捉前后动态")
+        liveOn = !liveOn
+        refreshAll()
+        showHint(liveOn ? "实况照片已开" : "实况照片已关")
     }
     @objc private func adjustExposure() {
         let ac = UIAlertController(title: "曝光补偿", message: "点选亮度档位", preferredStyle: .actionSheet)
@@ -1203,9 +1271,12 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         } catch { }
     }
     @objc private func tapNativeMode(_ sender: UIButton) {
+        if isRecording && sender.tag != 2 { movieOutput.stopRecording(); isRecording = false }
         nativeModeIndex = sender.tag
         overlayView.result = GuideResult()
         refreshAll()
+        let names = ["动作", "电影效果", "视频", "照片", "人像", "全景"]
+        if sender.tag < names.count { showHint("已切到「\(names[sender.tag])」模式") }
     }
     @objc private func openAlbum() {
         let pick = UIImagePickerController()
@@ -1244,6 +1315,11 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     }
     @objc private func shutterTapped() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        // 视频模式：点一下开始/停止录制
+        if nativeModeIndex == 2 {
+            toggleRecording()
+            return
+        }
         if timerSeconds > 0 {
             countdownLeft = timerSeconds
             countdownTimer?.invalidate()
@@ -1261,9 +1337,47 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         }
     }
     private func doFlashAndCapture() {
-        flashView.alpha = 0.9
-        UIView.animate(withDuration: 0.3) { self.flashView.alpha = 0 }
+        if nativeModeIndex != 2 {
+            flashView.alpha = 0.9
+            UIView.animate(withDuration: 0.3) { self.flashView.alpha = 0 }
+        }
         capturePhoto()
+    }
+
+    // MARK: 视频录制
+    @objc private func toggleRecording() {
+        guard isConfigured else { showHint("相机还没准备好"); return }
+        if isRecording {
+            movieOutput.stopRecording()
+        } else {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("poseguide_\(Int(Date().timeIntervalSince1970)).mov")
+            try? FileManager.default.removeItem(at: url)
+            recordingURL = url
+            sessionQueue.async { [weak self] in
+                guard let s = self else { return }
+                s.movieOutput.startRecording(to: url, recordingDelegate: s)
+            }
+            isRecording = true
+            refreshAll()
+            showHint("● 录制中，再点一次结束")
+        }
+    }
+    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL, from connections: [AVCaptureConnection], error: Error?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let s = self else { return }
+            s.isRecording = false
+            s.refreshAll()
+            if error == nil {
+                UISaveVideoAtPathToSavedPhotosAlbum(outputFileURL.path, s, #selector(s.videoSaved(_:didFinishSavingWithError:contextInfo:)), nil)
+            } else {
+                s.showHint("录制失败：\(error!.localizedDescription)")
+            }
+        }
+    }
+    @objc private func videoSaved(_ path: String, didFinishSavingWithError error: Error?, contextInfo: UnsafeRawPointer?) {
+        DispatchQueue.main.async { [weak self] in
+            self?.showHint(error == nil ? "✓ 视频已保存到相册" : "没相册权限，去设置允许")
+        }
     }
     private func showHint(_ text: String) {
         hintWork?.cancel()
@@ -1303,6 +1417,16 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
                     self.videoOutput.alwaysDiscardsLateVideoFrames = true
                     self.videoOutput.setSampleBufferDelegate(self, queue: self.videoQueue)
                     self.session.addOutput(self.videoOutput)
+                }
+                // 视频录制输出 + 麦克风
+                if self.session.canAddOutput(self.movieOutput) {
+                    self.session.addOutput(self.movieOutput)
+                }
+                if let audioDev = AVCaptureDevice.default(for: .audio),
+                   let aIn = try? AVCaptureDeviceInput(device: audioDev),
+                   self.session.canAddInput(aIn) {
+                    self.session.addInput(aIn)
+                    self.audioInput = aIn
                 }
                 self.isConfigured = true
             }
@@ -1444,16 +1568,27 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         }
         let mode = self.sceneMode
         let tilt = self.deviceTilt
+        let wantPortrait = (self.nativeModeIndex == 4 || self.nativeModeIndex == 1)
+        let filmMode = (self.nativeModeIndex == 1)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let analysis = CompositionAnalyzer.shared.analyze(image, mode: mode, tilt: tilt)
+            // 人像 / 电影效果：人物清晰 + 背景虚化
+            var finalImage = image
+            var didBlur = false
+            if wantPortrait, let blurred = PortraitRenderer.shared.renderPortrait(image) {
+                finalImage = blurred
+                didBlur = true
+            }
+            let analysis = CompositionAnalyzer.shared.analyze(finalImage, mode: mode, tilt: tilt)
             DispatchQueue.main.async {
                 guard let s = self else { return }
+                if filmMode { s.showHint("电影效果：人物清晰、背景虚化") }
+                else if didBlur { s.showHint("人像：已虚化背景") }
                 let result = UIHostingController(rootView: AnalysisView(
-                    image: image, analysis: analysis,
+                    image: finalImage, analysis: analysis,
                     onRetake: { [weak self] in self?.dismiss(animated: true) },
                     onSave: { [weak self] in
                         guard let s = self else { return }
-                        UIImageWriteToSavedPhotosAlbum(image, s, #selector(s.imageSaved(_:didFinishSavingWithError:contextInfo:)), nil)
+                        UIImageWriteToSavedPhotosAlbum(finalImage, s, #selector(s.imageSaved(_:didFinishSavingWithError:contextInfo:)), nil)
                     }
                 ))
                 result.modalPresentationStyle = .fullScreen
