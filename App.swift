@@ -1061,11 +1061,16 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     }
 
     private func loadAlbumThumb() {
-        if #available(iOS 14.0, *) {
-            PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] st in
+        // 延迟到进入相机之后再读，避免阻塞/崩溃在启动关键路径；只在已授权时读，不主动弹权限框
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let s = self else { return }
+            if #available(iOS 14.0, *) {
+                let st = PHPhotoLibrary.authorizationStatus(for: .readWrite)
                 guard st == .authorized || st == .limited else { return }
-                DispatchQueue.main.async { self?.fetchLatestThumb() }
+            } else {
+                guard PHPhotoLibrary.authorizationStatus() == .authorized else { return }
             }
+            s.fetchLatestThumb()
         }
     }
     private func fetchLatestThumb() {
@@ -1075,7 +1080,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         let res = PHAsset.fetchAssets(with: .image, options: opts)
         guard let asset = res.firstObject else { return }
         let imgMgr = PHImageManager.default()
-        let req = PHImageRequestOptions(); req.isSynchronous = true; req.deliveryMode = .fastFormat
+        let req = PHImageRequestOptions(); req.isSynchronous = false; req.deliveryMode = .fastFormat
         imgMgr.requestImage(for: asset, targetSize: CGSize(width: 100, height: 100), contentMode: .aspectFill, options: req) { [weak self] img, _ in
             if let img = img { DispatchQueue.main.async { self?.albumThumb.image = img } }
         }
