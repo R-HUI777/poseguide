@@ -166,9 +166,12 @@ struct GuideResult {
     var step = 1
     var title = ""
     var desc = ""
+    var advice = ""                       // 明确文字引导：往左/右/靠近/后退/可拍
     var ready = false
-    var subject: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    var subject: CGPoint = CGPoint(x: 0.5, y: 0.5)   // 平滑后的主体中心
+    var subjectBox: CGRect = .zero         // 平滑后的主体框（归一化 0~1）
     var hasSubject = false
+    var targetBox: CGRect = .zero          // 推荐构图框（归一化，固定位置）
     var tilt: CGFloat = 0
     var poseJoints: [Int: CGPoint] = [:]
 }
@@ -397,20 +400,33 @@ final class CompositionOverlayView: UIView {
         guard r.width > 1, r.height > 1 else { return }
         guard aiOn else { return }
 
-        // 三分线（开关控制，默认开，对齐原生相机九宫格）
+        // 三分线（开关控制，默认开）
         if showGrid { drawGrid(ctx, r) }
+
+        // ① 固定推荐构图框——明确告诉用户"人/物应该站这里"
+        if result.targetBox != .zero {
+            let tb = normalizedRect(result.targetBox, in: r)
+            drawTargetBox(ctx, tb, ready: result.ready, label: result.title)
+        }
+
+        // ② 平滑后的主体框（检测到的实际位置，不再用飘动黄点）
+        if result.hasSubject && result.subjectBox != .zero {
+            let sb = normalizedRect(result.subjectBox, in: r)
+            drawSubjectBox(ctx, sb, ready: result.ready)
+        }
 
         // 人像骨架
         if !result.poseJoints.isEmpty { drawSkeleton(ctx, result.poseJoints, r) }
 
-        // 中央小黄点（镜头对焦点）
+        // 中央固定对焦点（小黄点，不动）
         drawReticle(ctx, r)
+    }
 
-        // 主体小黄点标记（识别到主体时，到位变绿勾）
-        if result.hasSubject {
-            let center = viewPoint(result.subject)
-            drawTargetRing(ctx, center, ready: result.ready, radius: 0)
-        }
+    private func normalizedRect(_ n: CGRect, in r: CGRect) -> CGRect {
+        CGRect(x: r.minX + n.minX * r.width,
+               y: r.minY + n.minY * r.height,
+               width: n.width * r.width,
+               height: n.height * r.height)
     }
 
     private func drawGrid(_ ctx: CGContext, _ r: CGRect) {
@@ -453,20 +469,70 @@ final class CompositionOverlayView: UIView {
         ctx.restoreGState()
     }
 
-    /// 主体小黄点：跟随识别到的主体；到位时变绿勾
-    private func drawTargetRing(_ ctx: CGContext, _ center: CGPoint, ready: Bool, radius: CGFloat) {
+    /// 固定推荐构图框：虚线 + 四角 + 顶部文字标签，明确"主体放这里"
+    private func drawTargetBox(_ ctx: CGContext, _ box: CGRect, ready: Bool, label: String) {
         ctx.saveGState()
-        let color = ready ? greenC : amber
-        ctx.setFillColor(color.cgColor)
-        ctx.fillEllipse(in: CGRect(x: center.x - 7, y: center.y - 7, width: 14, height: 14))
+        let col = ready ? greenC : amber
+        ctx.setStrokeColor(col.cgColor)
+        ctx.setLineWidth(ready ? 3 : 2)
+
+        // 虚线矩形
+        let path = UIBezierPath(roundedRect: box, cornerRadius: 12)
+        let dashed: [CGFloat] = ready ? [] : [8, 6]
+        path.setLineDash(dashed, count: dashed.count, phase: 0)
+        ctx.addPath(path.cgPath); ctx.strokePath()
+
+        // 四角加重（对焦框角标）
+        ctx.setLineDash(phase: 0, lengths: [])
+        ctx.setLineWidth(3.5)
+        let k = min(22, box.width * 0.28)
+        let corners = [
+            (box.minX, box.minY, 1, 1), (box.maxX, box.minY, -1, 1),
+            (box.minX, box.maxY, 1, -1), (box.maxX, box.maxY, -1, -1)
+        ]
+        for (x, y, sx, sy) in corners {
+            ctx.move(to: CGPoint(x: x + sx * k, y: y))
+            ctx.addLine(to: CGPoint(x: x, y: y))
+            ctx.addLine(to: CGPoint(x: x, y: y + sy * k))
+        }
+        ctx.strokePath()
+
+        // 顶部文字标签
+        if !label.isEmpty {
+            let text = label as NSString
+            let font = UIFont.systemFont(ofSize: 13, weight: .bold)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font, .foregroundColor: UIColor.black
+            ]
+            let tw = text.size(withAttributes: attrs).width
+            let tagW = tw + 20, tagH = 22
+            let tagX = box.midX - tagW / 2
+            let tagY = box.minY - tagH - 6
+            ctx.setFillColor(col.cgColor)
+            ctx.fill(UIBezierPath(roundedRect: CGRect(x: tagX, y: tagY, width: tagW, height: tagH), cornerRadius: 11).cgPath)
+            text.draw(at: CGPoint(x: tagX + 10, y: tagY + 3), withAttributes: attrs)
+        }
+
+        // 到位打勾
         if ready {
-            ctx.setLineWidth(2.5); ctx.setStrokeColor(UIColor.white.cgColor); ctx.setLineCap(.round)
+            let cx = box.maxX - 6, cy = box.minY + 6
+            ctx.setLineWidth(3); ctx.setStrokeColor(UIColor.white.cgColor); ctx.setLineCap(.round)
             let q = UIBezierPath()
-            q.move(to: CGPoint(x: center.x - 5, y: center.y))
-            q.addLine(to: CGPoint(x: center.x - 1, y: center.y + 4))
-            q.addLine(to: CGPoint(x: center.x + 6, y: center.y - 4))
+            q.move(to: CGPoint(x: cx - 20, y: cy))
+            q.addLine(to: CGPoint(x: cx - 13, y: cy + 7))
+            q.addLine(to: CGPoint(x: cx + 2, y: cy - 9))
             ctx.addPath(q.cgPath); ctx.strokePath()
         }
+        ctx.restoreGState()
+    }
+
+    /// 检测到的主体框（平滑后）：白色实线，到位变绿
+    private func drawSubjectBox(_ ctx: CGContext, _ box: CGRect, ready: Bool) {
+        ctx.saveGState()
+        ctx.setStrokeColor((ready ? greenC : UIColor.white.withAlphaComponent(0.85)).cgColor)
+        ctx.setLineWidth(2)
+        ctx.addPath(UIBezierPath(roundedRect: box, cornerRadius: 8).cgPath)
+        ctx.strokePath()
         ctx.restoreGState()
     }
 }
@@ -788,6 +854,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let flipBtn = UIButton(type: .system)
 
     private let aiBadge = UILabel()            // 顶部小标"AI构图 开"
+    private let guideTextLabel = UILabel()     // 取景区持续引导文字
     private let hintLabel = UILabel()
     private var hintWork: DispatchWorkItem?
 
@@ -856,6 +923,16 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         aiBadge.layer.cornerRadius = 9
         aiBadge.clipsToBounds = true
         previewBox.addSubview(aiBadge)
+
+        // 持续引导文字（取景区上方居中）
+        guideTextLabel.text = "把主体放进取景区"
+        guideTextLabel.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        guideTextLabel.textColor = .white
+        guideTextLabel.textAlignment = .center
+        guideTextLabel.backgroundColor = UIColor.black.withAlphaComponent(0.5)
+        guideTextLabel.layer.cornerRadius = 13
+        guideTextLabel.clipsToBounds = true
+        previewBox.addSubview(guideTextLabel)
 
         // ===== 顶部工具栏 =====
         view.addSubview(topTools)
@@ -976,7 +1053,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         view.addSubview(hintLabel)
 
         // 所有参与约束的控件先入层级
-        let all: [UIView] = [previewBox, overlayView, flashView, aiBadge, topTools,
+        let all: [UIView] = [previewBox, overlayView, flashView, aiBadge, guideTextLabel, topTools,
                              flashBtn, timerBtn, exposureLabel, expandBtn, rawBtn, liveBtn,
                              gridBtn, aiToggleBtn, levelBtn, zoomCapsule, modeScrollView, modeStack,
                              bottomBar, albumBtn, albumThumb, shutterButton, flipBtn, hintLabel]
@@ -1043,6 +1120,12 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             aiBadge.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             aiBadge.widthAnchor.constraint(equalToConstant: 66),
             aiBadge.heightAnchor.constraint(equalToConstant: 18),
+
+            // 持续引导文字（AI 小标右侧同一行）
+            guideTextLabel.topAnchor.constraint(equalTo: topTools.bottomAnchor, constant: 6),
+            guideTextLabel.leadingAnchor.constraint(equalTo: aiBadge.trailingAnchor, constant: 8),
+            guideTextLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            guideTextLabel.heightAnchor.constraint(equalToConstant: 28),
 
             // 提示
             hintLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -1273,7 +1356,9 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     @objc private func tapNativeMode(_ sender: UIButton) {
         if isRecording && sender.tag != 2 { movieOutput.stopRecording(); isRecording = false }
         nativeModeIndex = sender.tag
+        smoothInit = false
         overlayView.result = GuideResult()
+        guideTextLabel.text = "把主体放进取景区"
         refreshAll()
         let names = ["动作", "电影效果", "视频", "照片", "人像", "全景"]
         if sender.tag < names.count { showHint("已切到「\(names[sender.tag])」模式") }
@@ -1468,22 +1553,122 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         case .scene: detectScene()
         }
     }
-    private func publish(_ r: GuideResult) {
-        DispatchQueue.main.async { [weak self] in
-            guard let s = self else { return }
-            s.overlayView.result = r
-            s.overlayView.setNeedsDisplay()
-        }
-    }
-    private func makeResult(subject: CGPoint, hasSubject: Bool, extraGood: Bool) -> GuideResult {
+    // 平滑状态：逐帧检测结果做指数移动平均，消除黄点/框抖动
+    private var smoothCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    private var smoothBox: CGRect = CGRect(x: 0.4, y: 0.3, width: 0.2, height: 0.35)
+    private var smoothInit = false
+
+    private func makeResult(subject: CGPoint, hasSubject: Bool, extraGood: Bool, box: CGRect = .zero) -> GuideResult {
         var r = GuideResult()
         r.hasSubject = hasSubject
         r.subject = subject
-        guard hasSubject else { r.title = "找到主体"; return r }
-        let dx = subject.x - 0.5, dy = subject.y - 0.5
-        let inRing = sqrt(dx*dx + dy*dy) < 0.10
-        if inRing && extraGood { r.ready = true }
+        r.subjectBox = box
         return r
+    }
+
+    /// 各模式的固定推荐构图框（归一化）。人像→左三分点竖框；风景→下三分之一横线带；物品→居中方框
+    private func targetBoxFor(_ mode: SceneMode) -> CGRect {
+        switch mode {
+        case .portrait:
+            // 主体放在左三分点，竖构图（眼睛略高于上三分线）
+            return CGRect(x: 0.10, y: 0.12, width: 0.30, height: 0.62)
+        case .scene:
+            // 风景：地平线落在下三分之一，推荐一个横向区域
+            return CGRect(x: 0.08, y: 0.52, width: 0.84, height: 0.18)
+        case .object:
+            // 物品：居中方框
+            return CGRect(x: 0.30, y: 0.28, width: 0.40, height: 0.44)
+        }
+    }
+    private func targetTitleFor(_ mode: SceneMode) -> String {
+        switch mode {
+        case .portrait: return "人物放这里"
+        case .scene: return "地平线放这里"
+        case .object: return "物品放这里"
+        }
+    }
+
+    private func publish(_ r: GuideResult) {
+        var out = r
+        // 平滑：α=0.25，主体框/中心稳定不飘
+        let a: CGFloat = 0.25
+        if r.hasSubject {
+            if !smoothInit {
+                smoothCenter = r.subject
+                if r.subjectBox != .zero { smoothBox = r.subjectBox }
+                smoothInit = true
+            } else {
+                smoothCenter = CGPoint(x: smoothCenter.x + (r.subject.x - smoothCenter.x) * a,
+                                       y: smoothCenter.y + (r.subject.y - smoothCenter.y) * a)
+                if r.subjectBox != .zero {
+                    smoothBox = CGRect(x: smoothBox.minX + (r.subjectBox.minX - smoothBox.minX) * a,
+                                       y: smoothBox.minY + (r.subjectBox.minY - smoothBox.minY) * a,
+                                       width: smoothBox.width + (r.subjectBox.width - smoothBox.width) * a,
+                                       height: smoothBox.height + (r.subjectBox.height - smoothBox.height) * a)
+                }
+            }
+            out.subject = smoothCenter
+            if r.subjectBox != .zero { out.subjectBox = smoothBox }
+        } else {
+            smoothInit = false
+        }
+
+        // 固定推荐框 + 标题
+        let tb = targetBoxFor(sceneMode)
+        out.targetBox = tb
+        out.title = targetTitleFor(sceneMode)
+
+        // 生成明确文字建议
+        if sceneMode == .scene {
+            // 风景：只看水平角，给明确的转向建议
+            let t = deviceTilt
+            if abs(t) <= 3 {
+                out.ready = true
+                out.advice = "✓ 画面水平，可以拍了"
+            } else if t > 0 {
+                out.advice = "画面右低左高 \(Int(abs(t)))°，把手机往右转平"
+            } else {
+                out.advice = "画面左低右高 \(Int(abs(t)))°，把手机往左转平"
+            }
+        } else if !out.hasSubject {
+            out.advice = "还没找到主体，把\(sceneMode == .portrait ? "人" : "物品")放进画面"
+        } else {
+            let c = out.subject
+            let tc = CGPoint(x: tb.midX, y: tb.midY)
+            let dx = c.x - tc.x, dy = c.y - tc.y
+            let inX = abs(dx) < tb.width * 0.5
+            let inY = abs(dy) < tb.height * 0.5
+            let area = out.subjectBox.width * out.subjectBox.height
+            let who = sceneMode == .portrait ? "人" : "物品"
+            if inX && inY && area >= 0.04 && area <= 0.55 {
+                out.ready = true
+                out.advice = "✓ 位置很好，可以拍了"
+            } else if abs(dx) > tb.width * 0.5 {
+                out.advice = dx > 0 ? "往左移手机，让\(who)靠左" : "往右移手机，让\(who)靠右"
+            } else if dy > tb.height * 0.5 {
+                out.advice = "把手机抬高一点"
+            } else if dy < -tb.height * 0.5 {
+                out.advice = "把手机放低一点"
+            } else if area < 0.04 {
+                out.advice = "离近一点，\(who)太小"
+            } else {
+                out.advice = "退后一点，\(who)太满"
+            }
+        }
+        out.desc = out.advice
+        DispatchQueue.main.async { [weak self] in
+            guard let s = self else { return }
+            s.overlayView.result = out
+            s.overlayView.setNeedsDisplay()
+            s.updateGuideText(out.advice, ready: out.ready)
+        }
+    }
+
+    /// 更新取景区顶部的持续引导文字
+    private func updateGuideText(_ text: String, ready: Bool) {
+        guideTextLabel.text = text
+        guideTextLabel.textColor = ready ? yellow : .white
+        guideTextLabel.backgroundColor = ready ? UIColor.black.withAlphaComponent(0.75) : UIColor.black.withAlphaComponent(0.5)
     }
     private func detectPhoto(_ sb: CMSampleBuffer) {
         let request = VNGenerateObjectnessBasedSaliencyImageRequest()
@@ -1496,7 +1681,8 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         let bb = obj.boundingBox
         let center = CGPoint(x: bb.midX, y: 1 - bb.midY)
         let area = bb.width * bb.height
-        publish(makeResult(subject: center, hasSubject: true, extraGood: area > 0.08 && area < 0.7))
+        let uiBox = CGRect(x: bb.minX, y: 1 - bb.maxY, width: bb.width, height: bb.height)
+        publish(makeResult(subject: center, hasSubject: true, extraGood: area > 0.08 && area < 0.7, box: uiBox))
     }
     private func detectPortrait(_ sb: CMSampleBuffer) {
         let handler = VNImageRequestHandler(cmSampleBuffer: sb, options: [:])
@@ -1516,7 +1702,14 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             if let a = anchor {
                 let lx = pt(.leftShoulder), rx = pt(.rightShoulder)
                 let center = (lx != nil && rx != nil) ? CGPoint(x: (lx!.x + rx!.x)/2, y: a.y) : a
-                var r = makeResult(subject: center, hasSubject: true, extraGood: true)
+                // 用骨架点外接框作为人体框（加一点边距）
+                let xs = joints.values.map { $0.x }, ys = joints.values.map { $0.y }
+                var bodyBox: CGRect = .zero
+                if let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() {
+                    bodyBox = CGRect(x: minX - 0.03, y: minY - 0.03,
+                                     width: maxX - minX + 0.06, height: maxY - minY + 0.06)
+                }
+                var r = makeResult(subject: center, hasSubject: true, extraGood: true, box: bodyBox)
                 r.poseJoints = joints
                 publish(r); return
             }
@@ -1524,25 +1717,27 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         if let face = (faceReq.results as? [VNFaceObservation])?.first {
             let b = face.boundingBox
             let c = CGPoint(x: b.midX, y: 1 - b.midY)
-            publish(makeResult(subject: c, hasSubject: true, extraGood: b.width * b.height > 0.02))
+            let uiBox = CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
+            publish(makeResult(subject: c, hasSubject: true, extraGood: b.width * b.height > 0.02, box: uiBox))
             return
         }
         if let sal = saliencyReq.results?.first as? VNSaliencyImageObservation,
            let obj = sal.salientObjects?.first {
             let b = obj.boundingBox
             let c = CGPoint(x: b.midX, y: 1 - b.midY)
-            publish(makeResult(subject: c, hasSubject: true, extraGood: false))
+            let uiBox = CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
+            publish(makeResult(subject: c, hasSubject: true, extraGood: false, box: uiBox))
             return
         }
         publish(makeResult(subject: CGPoint(x: 0.5, y: 0.5), hasSubject: false, extraGood: false))
     }
     private func detectScene() {
-        let flat = abs(deviceTilt) <= 3
         var r = GuideResult()
         r.hasSubject = true
-        r.subject = CGPoint(x: 0.5, y: 1.0/3)
+        // 位置固定在推荐框中心，避免位置误判；风景引导只看水平角
+        r.subject = CGPoint(x: 0.5, y: 0.61)
         r.tilt = deviceTilt
-        r.ready = flat
+        r.ready = abs(deviceTilt) <= 3
         publish(r)
     }
     private func startMotion() {
