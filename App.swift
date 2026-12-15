@@ -193,6 +193,7 @@ struct GuideResult {
     var hasSubject = false
     var tilt: CGFloat = 0   // 画面倾斜角（度），全模式水平仪用
     var poseJoints: [Int: CGPoint] = [:]  // 人像骨架关节点(归一化,左上原点)
+    var poseConns: [(Int, Int)] = []      // 人像骨架连线（对应关节下标）
 }
 
 /// 人像骨架关节点顺序（COCO 13 点）
