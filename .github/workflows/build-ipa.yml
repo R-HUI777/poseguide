@@ -10,7 +10,7 @@ jobs:
     - name: Inject build number into app version
       run: |
         # 让 App 内版本号 = 本次编译序号，Release tag 也用它，形成自动更新闭环
-        sed -i '' "s/private let APP_VERSION = [0-9]*/private let APP_VERSION = ${{ github.run_number }}/" PoseGuide/App.swift
+        sed -i '' "s/private let APP_VERSION = [0-9]*/private let APP_VERSION = ${{ github.run_number }}/" App.swift || true
     - name: Install build tools (prebuilt binaries, no Homebrew)
       run: |
         # Intel runner 的 Homebrew 是 Tier3（全部源码编译：automake/openssl 常因
