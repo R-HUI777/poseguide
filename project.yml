@@ -15,7 +15,7 @@ targets:
     type: application
     platform: iOS
     sources:
-      - PoseGuide
+      - App.swift
     settings:
       GENERATE_INFOPLIST_FILE: YES
       INFOPLIST_KEY_CFBundleDisplayName: "构图教练"
