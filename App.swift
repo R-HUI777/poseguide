@@ -158,7 +158,8 @@ struct CameraView: UIViewControllerRepresentable {
 }
 
 // MARK: - 数据模型
-enum SceneMode: Int { case photo = 0, portrait = 1, scene = 2 }
+/// 三种拍摄模式：人像 / 风景 / 物品
+enum SceneMode: Int { case portrait = 0, scene = 1, object = 2 }
 
 struct GuideResult {
     var step = 1
@@ -180,6 +181,151 @@ private let SKELETON: [(Int, Int)] = [
     (0, 1), (0, 2), (1, 2), (1, 3), (3, 5), (2, 4), (4, 6),
     (1, 7), (2, 8), (7, 8), (7, 9), (9, 11), (8, 10), (10, 12)
 ]
+
+// MARK: - 拍后构图分析：对静态照片做 Vision 分析，给出角度/位置建议
+/// 单条构图建议
+struct CompositionTip {
+    let icon: String
+    let text: String
+    let good: Bool
+}
+
+/// 分析结论
+struct PhotoAnalysis {
+    var score: Int = 0                       // 构图评分 0-100
+    var grade: String = ""                   // 评级文案
+    var tips: [CompositionTip] = []          // 具体建议
+    // 叠加标注（归一化坐标，原点左上，y 已翻转成 UIKit 习惯）
+    var subjectBoxes: [CGRect] = []
+    var faceBoxes: [CGRect] = []
+    var hasSubject = false
+    var mode: SceneMode = .portrait
+    var summary = ""
+    var horizonY: CGFloat? = nil             // 风景模式的水平线参考
+}
+
+/// 纯 Vision 静态分析器：输入 UIImage + 拍摄模式 + 拍摄时倾角，输出构图诊断
+final class CompositionAnalyzer {
+    static let shared = CompositionAnalyzer()
+
+    func analyze(_ image: UIImage, mode: SceneMode, tilt: CGFloat) -> PhotoAnalysis {
+        var out = PhotoAnalysis()
+        out.mode = mode
+        let handler = VNImageRequestHandler(cgImage: image.cgImage!, options: [:])
+
+        // 按模式选择请求：人像要脸+人体，物品/风景要显著性
+        let faceReq = VNDetectFaceRectanglesRequest()
+        let bodyReq = VNDetectHumanBodyPoseRequest()
+        let salReq = VNGenerateObjectnessBasedSaliencyImageRequest()
+        try? handler.perform([faceReq, bodyReq, salReq])
+
+        let faces = (faceReq.results as? [VNFaceObservation]) ?? []
+
+        // 归一化矩形：Vision 原点左下 → UIKit 原点左上
+        func toUI(_ b: CGRect) -> CGRect {
+            CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
+        }
+        out.faceBoxes = faces.map { toUI($0.boundingBox) }
+
+        // 主体框：人像优先脸框，其次人体外接框，最后显著性
+        var subjectRects: [CGRect] = out.faceBoxes
+        if subjectRects.isEmpty {
+            if let obs = bodyReq.results?.first as? VNHumanBodyPoseObservation,
+               let pts = try? obs.recognizedPoints(.all) {
+                var xs: [CGFloat] = [], ys: [CGFloat] = []
+                for (_, p) in pts where p.confidence > 0.3 {
+                    xs.append(p.location.x); ys.append(1 - p.location.y)
+                }
+                if let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() {
+                    subjectRects = [CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)]
+                }
+            }
+        }
+        if subjectRects.isEmpty,
+           let sal = salReq.results?.first as? VNSaliencyImageObservation,
+           let objs = sal.salientObjects {
+            for o in objs.prefix(3) { subjectRects.append(toUI(o.boundingBox)) }
+        }
+        out.subjectBoxes = subjectRects
+        out.hasSubject = !subjectRects.isEmpty
+
+        var tips: [CompositionTip] = []
+        var score = 55
+
+        // —— 通用：主体位置与占比 ——
+        if let main = subjectRects.first {
+            let cx = main.midX, cy = main.midY
+            let area = main.width * main.height
+            // 水平位置
+            if cx < 0.38 {
+                tips.append(CompositionTip(icon: "arrow.right", text: "主体偏左：向右挪手机，把主体放到画面右三分之一", good: false))
+                score -= 12
+            } else if cx > 0.62 {
+                tips.append(CompositionTip(icon: "arrow.left", text: "主体偏右：向左挪手机，把主体放到画面左三分之一", good: false))
+                score -= 12
+            } else {
+                tips.append(CompositionTip(icon: "checkmark", text: "主体水平位置不错，接近三分线", good: true))
+                score += 8
+            }
+            // 占比
+            if area < 0.06 {
+                tips.append(CompositionTip(icon: "plus.magnifyingglass", text: "主体太小：靠近一点，让主体占画面更大比例", good: false))
+                score -= 10
+            } else if area > 0.55 {
+                tips.append(CompositionTip(icon: "minus.magnifyingglass", text: "主体太满：后退半步，四周留出呼吸空间", good: false))
+                score -= 8
+            } else {
+                tips.append(CompositionTip(icon: "checkmark", text: "主体占比合适", good: true))
+                score += 6
+            }
+        } else {
+            tips.append(CompositionTip(icon: "viewfinder", text: "没识别到清晰主体：找个明确对象，靠近并对准它再拍", good: false))
+            score -= 20
+        }
+
+        // —— 按模式给专业建议 ——
+        switch mode {
+        case .portrait:
+            if faces.isEmpty {
+                tips.append(CompositionTip(icon: "person.crop.square", text: "人像模式没看到脸：让人物正对镜头，拍半身更稳", good: false))
+                score -= 8
+            } else {
+                tips.append(CompositionTip(icon: "person.fill", text: "检测到 \(faces.count) 张人脸，眼睛尽量落在上三分之一线", good: true))
+                score += 5
+            }
+        case .scene:
+            // 风景：地平线水平最重要
+            if abs(tilt) > 4 {
+                let dir = tilt > 0 ? "顺时针" : "逆时针"
+                tips.append(CompositionTip(icon: "rotate.left", text: "画面歪了约 \(Int(abs(tilt)))°：把手机\(dir)方向摆平", good: false))
+                score -= 12
+            } else {
+                tips.append(CompositionTip(icon: "checkmark", text: "画面水平，地平线很稳", good: true))
+                score += 8
+            }
+            out.horizonY = 0.62
+            tips.append(CompositionTip(icon: "square.grid.2x2", text: "风景把地平线放在下三分之一，天空/地面更均衡", good: true))
+        case .object:
+            if let main = subjectRects.first {
+                let cx = main.midX, cy = main.midY
+                if abs(cx - 0.5) < 0.08 && abs(cy - 0.5) < 0.1 {
+                    tips.append(CompositionTip(icon: "checkmark", text: "物品居中，主体突出", good: true))
+                    score += 6
+                } else {
+                    tips.append(CompositionTip(icon: "scope", text: "物品模式建议主体居中，方便看清全貌", good: false))
+                    score -= 5
+                }
+            }
+        }
+
+        score = max(20, min(99, score))
+        out.score = score
+        out.grade = score >= 85 ? "构图很棒" : score >= 70 ? "不错，还能更好" : score >= 55 ? "及格，再调调角度" : "需要重新构图"
+        out.summary = "\(out.grade) · 构图评分 \(score) 分"
+        out.tips = tips
+        return out
+    }
+}
 
 // MARK: - 绘制层：准星 + 目标圈 + 三分线 + 骨架（白/绿/粉三色，对齐炅图）
 final class CompositionOverlayView: UIView {
@@ -398,6 +544,167 @@ struct EditView: View {
     }
 }
 
+// MARK: - 把构图建议画到照片上（三分线 / 主体框 / 脸框 / 准星 / 水平线）
+private func renderAnnotated(_ image: UIImage, analysis: PhotoAnalysis) -> UIImage {
+    let fmt = UIGraphicsImageRendererFormat()
+    fmt.scale = image.scale
+    return UIGraphicsImageRenderer(size: image.size, format: fmt).image { _ in
+        image.draw(in: CGRect(origin: .zero, size: image.size))
+        let r = CGRect(origin: .zero, size: image.size)
+        let w = r.width, h = r.height
+        let yellow = UIColor(red: 1.0, green: 0.78, blue: 0.34, alpha: 1)
+        let green = UIColor(red: 0.29, green: 0.88, blue: 0.54, alpha: 1)
+        let pink = UIColor(red: 1.0, green: 0.42, blue: 0.62, alpha: 1)
+
+        // 三分线
+        UIColor.white.withAlphaComponent(0.42).setStroke()
+        let grid = UIBezierPath()
+        grid.lineWidth = max(1, w * 0.003)
+        let dash: [CGFloat] = [max(3, w * 0.012), max(5, w * 0.018)]
+        grid.setLineDash(dash, count: 2, phase: 0)
+        for i in 1...2 {
+            let x = w * CGFloat(i) / 3, y = h * CGFloat(i) / 3
+            grid.move(to: CGPoint(x: x, y: 0)); grid.addLine(to: CGPoint(x: x, y: h))
+            grid.move(to: CGPoint(x: 0, y: y)); grid.addLine(to: CGPoint(x: w, y: y))
+        }
+        grid.stroke()
+
+        // 主体框（主框黄色较粗，其余淡黄）
+        for (i, b) in analysis.subjectBoxes.enumerated() {
+            (i == 0 ? yellow : yellow.withAlphaComponent(0.55)).setStroke()
+            let p = UIBezierPath(rect: CGRect(x: b.minX * w, y: b.minY * h, width: b.width * w, height: b.height * h))
+            p.lineWidth = max(2, w * (i == 0 ? 0.007 : 0.004))
+            p.stroke()
+        }
+        // 人脸框（粉色）
+        for b in analysis.faceBoxes {
+            pink.setStroke()
+            let p = UIBezierPath(rect: CGRect(x: b.minX * w, y: b.minY * h, width: b.width * w, height: b.height * h))
+            p.lineWidth = max(2, w * 0.005)
+            p.stroke()
+        }
+        // 风景水平线参考
+        if let hy = analysis.horizonY {
+            green.withAlphaComponent(0.85).setStroke()
+            let y = hy * h
+            let p = UIBezierPath()
+            p.lineWidth = max(2, w * 0.005)
+            let hdash: [CGFloat] = [max(6, w * 0.02), max(4, w * 0.012)]
+            p.setLineDash(hdash, count: 2, phase: 0)
+            p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: w, y: y))
+            p.stroke()
+        }
+        // 中央准星
+        UIColor.white.withAlphaComponent(0.9).setStroke()
+        let c = CGPoint(x: w / 2, y: h / 2)
+        let k = max(10, w * 0.03)
+        let reticle = UIBezierPath()
+        reticle.lineWidth = max(2, w * 0.004)
+        reticle.move(to: CGPoint(x: c.x - k, y: c.y)); reticle.addLine(to: CGPoint(x: c.x - k * 0.35, y: c.y))
+        reticle.move(to: CGPoint(x: c.x + k * 0.35, y: c.y)); reticle.addLine(to: CGPoint(x: c.x + k, y: c.y))
+        reticle.move(to: CGPoint(x: c.x, y: c.y - k)); reticle.addLine(to: CGPoint(x: c.x, y: c.y - k * 0.35))
+        reticle.move(to: CGPoint(x: c.x, y: c.y + k * 0.35)); reticle.addLine(to: CGPoint(x: c.x, y: c.y + k))
+        reticle.stroke()
+    }
+}
+
+// MARK: - 分析结果页：评分 + 角度/位置建议 + 标注图，可重拍或去出片
+struct AnalysisView: View {
+    let image: UIImage
+    let analysis: PhotoAnalysis
+    var onRetake: () -> Void
+    var onSave: () -> Void
+    @State private var showOriginal = false
+
+    private var displayed: UIImage { showOriginal ? image : renderAnnotated(image, analysis: analysis) }
+    private let pink = Color(red: 1.0, green: 0.42, blue: 0.62)
+
+    var body: some View {
+        ZStack {
+            Color(red: 0.06, green: 0.06, blue: 0.07).ignoresSafeArea()
+            VStack(spacing: 0) {
+                // 顶栏
+                HStack {
+                    Button(action: onRetake) {
+                        HStack(spacing: 4) { Image(systemName: "chevron.left"); Text("重拍") }
+                    }
+                    Spacer()
+                    Text("构图分析").font(.headline).foregroundColor(.white)
+                    Spacer()
+                    Button(action: { showOriginal.toggle() }) {
+                        Text(showOriginal ? "看标注" : "看原图").font(.subheadline)
+                    }
+                }
+                .foregroundColor(pink)
+                .padding(.horizontal, 16).padding(.vertical, 12)
+
+                // 标注图
+                Image(uiImage: displayed)
+                    .resizable().scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, 12)
+
+                // 评分割
+                HStack(spacing: 14) {
+                    ZStack {
+                        Circle().stroke(pink, lineWidth: 4).frame(width: 54, height: 54)
+                        Text("\(analysis.score)").font(.system(size: 20, weight: .bold)).foregroundColor(.white)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(analysis.summary).font(.subheadline).fontWeight(.semibold).foregroundColor(.white)
+                        Text(modeName).font(.caption).foregroundColor(.gray)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 18).padding(.top, 12)
+
+                // 建议列表
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(analysis.tips.enumerated()), id: \.offset) { _, tip in
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: tip.icon)
+                                    .foregroundColor(tip.good ? Color(red: 0.29, green: 0.88, blue: 0.54) : pink)
+                                    .frame(width: 22)
+                                Text(tip.text).font(.footnote).foregroundColor(.white.opacity(0.9))
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .background(Color.white.opacity(0.06))
+                    .cornerRadius(12)
+                }
+                .frame(maxHeight: 190)
+                .padding(.horizontal, 14).padding(.top, 8)
+
+                // 底部动作
+                HStack(spacing: 14) {
+                    Button(action: onRetake) {
+                        Text("重拍").font(.headline).foregroundColor(.white)
+                            .frame(maxWidth: .infinity).padding(.vertical, 14)
+                            .background(Color.white.opacity(0.12)).cornerRadius(24)
+                    }
+                    Button(action: onSave) {
+                        Text("保存照片").font(.headline).foregroundColor(.black)
+                            .frame(maxWidth: .infinity).padding(.vertical, 14)
+                            .background(pink).cornerRadius(24)
+                    }
+                }
+                .padding(.horizontal, 18).padding(.vertical, 14)
+            }
+        }
+    }
+
+    private var modeName: String {
+        switch analysis.mode {
+        case .portrait: return "人像构图诊断"
+        case .scene: return "风景构图诊断"
+        case .object: return "物品构图诊断"
+        }
+    }
+}
+
 // MARK: - 相机控制器（炅图式界面）
 final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate {
 
@@ -581,9 +888,9 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             toolButtons.append(b)
         }
 
-        // 模式 tab：照片 / 人像 / 风景
+        // 模式 tab：人像 / 风景 / 物品
         view.addSubview(tabRow)
-        for (i, name) in ["照片", "人像", "风景"].enumerated() {
+        for (i, name) in ["人像", "风景", "物品"].enumerated() {
             let b = UIButton(type: .system)
             b.setTitle(name, for: .normal)
             b.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .medium)
@@ -787,7 +1094,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
 
     private func refreshAll() {
         // 模式标题 + tab 高亮
-        let titles = ["照片模式教程", "人像模式教程", "风景模式教程"]
+        let titles = ["人像模式教程", "风景模式教程", "物品模式教程"]
         navTitle.text = titles[sceneMode.rawValue]
         for (i, b) in tabButtons.enumerated() {
             b.setTitleColor(i == sceneMode.rawValue ? pink : UIColor.white.withAlphaComponent(0.55), for: .normal)
@@ -812,15 +1119,15 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             return
         }
         switch sceneMode {
-        case .photo:
-            stepLabel.text = "移动画面对准主体 2/4"
-            descLabel.text = "拖动画面或转动手机，让中央的准星进入圆圈"
         case .portrait:
-            stepLabel.text = "移动画面对准主体 3/4"
-            descLabel.text = "拖动画面或转动手机，让中央的准星进入圆圈"
+            stepLabel.text = "移动画面对准人物 3/4"
+            descLabel.text = "让中央准星进入人物圆圈，拍完自动分析构图"
         case .scene:
             stepLabel.text = "摆平手机对齐地平线 2/4"
-            descLabel.text = "转动手机，让画面保持水平"
+            descLabel.text = "转动手机保持水平，拍完自动分析构图"
+        case .object:
+            stepLabel.text = "移动画面对准物品 2/4"
+            descLabel.text = "让中央准星进入物品圆圈，拍完自动分析构图"
         }
         stepLabel.textColor = .white
     }
@@ -970,7 +1277,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         frameCounter += 1
         if frameCounter % 3 != 0 { return }
         switch sceneMode {
-        case .photo: detectPhoto(sampleBuffer)
+        case .object: detectPhoto(sampleBuffer)
         case .portrait: detectPortrait(sampleBuffer)
         case .scene: detectScene()
         }
@@ -1020,27 +1327,49 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     }
 
     private func detectPortrait(_ sb: CMSampleBuffer) {
-        let request = VNDetectHumanBodyPoseRequest()
         let handler = VNImageRequestHandler(cmSampleBuffer: sb, options: [:])
-        do { try handler.perform([request]) } catch { return }
-        guard let obs = request.results?.first as? VNHumanBodyPoseObservation,
-              let dict = try? obs.recognizedPoints(.all) else {
-            publish(makeResult(subject: CGPoint(x: 0.5, y: 0.5), hasSubject: false, extraGood: false)); return
+        let bodyReq = VNDetectHumanBodyPoseRequest()
+        let faceReq = VNDetectFaceRectanglesRequest()
+        let saliencyReq = VNGenerateObjectnessBasedSaliencyImageRequest()
+        try? handler.perform([bodyReq, faceReq, saliencyReq])
+
+        // 优先人体姿态（半身以上可用 nose+肩即可，不强求髋部）
+        if let obs = bodyReq.results?.first as? VNHumanBodyPoseObservation,
+           let dict = try? obs.recognizedPoints(.all) {
+            func pt(_ n: VNHumanBodyPoseObservation.JointName) -> CGPoint? {
+                guard let p = dict[n], p.confidence > 0.2 else { return nil }
+                return CGPoint(x: p.location.x, y: 1 - p.location.y)
+            }
+            var joints: [Int: CGPoint] = [:]
+            for (i, name) in JOINT_ORDER.enumerated() { if let p = pt(name) { joints[i] = p } }
+            let anchor = pt(.nose) ?? pt(.leftShoulder) ?? pt(.rightShoulder)
+            if let a = anchor {
+                // 目标点取鼻/肩水平中点，构图更自然
+                let lx = pt(.leftShoulder), rx = pt(.rightShoulder)
+                let center = (lx != nil && rx != nil)
+                    ? CGPoint(x: (lx!.x + rx!.x)/2, y: a.y)
+                    : a
+                var r = makeResult(subject: center, hasSubject: true, extraGood: true)
+                r.poseJoints = joints
+                publish(r); return
+            }
         }
-        func pt(_ n: VNHumanBodyPoseObservation.JointName) -> CGPoint? {
-            guard let p = dict[n], p.confidence > 0.2 else { return nil }
-            return CGPoint(x: p.location.x, y: 1 - p.location.y)
+        // 兜底2：人脸框
+        if let face = (faceReq.results as? [VNFaceObservation])?.first {
+            let b = face.boundingBox
+            let c = CGPoint(x: b.midX, y: 1 - b.midY)
+            publish(makeResult(subject: c, hasSubject: true, extraGood: b.width * b.height > 0.02))
+            return
         }
-        guard let lh = pt(.leftHip), let rh = pt(.rightHip), let nose = pt(.nose) else {
-            publish(makeResult(subject: CGPoint(x: 0.5, y: 0.5), hasSubject: false, extraGood: false)); return
+        // 兜底3：显著性主体；都没有才显示"未找到"
+        if let sal = saliencyReq.results?.first as? VNSaliencyImageObservation,
+           let obj = sal.salientObjects?.first {
+            let b = obj.boundingBox
+            let c = CGPoint(x: b.midX, y: 1 - b.midY)
+            publish(makeResult(subject: c, hasSubject: true, extraGood: false))
+            return
         }
-        var joints: [Int: CGPoint] = [:]
-        for (i, name) in JOINT_ORDER.enumerated() { if let p = pt(name) { joints[i] = p } }
-        let hip = CGPoint(x: (lh.x + rh.x)/2, y: (lh.y + rh.y)/2)
-        let bodyH = hip.y - nose.y
-        var r = makeResult(subject: hip, hasSubject: true, extraGood: bodyH > 0.18 && bodyH < 0.55)
-        r.poseJoints = joints
-        publish(r)
+        publish(makeResult(subject: CGPoint(x: 0.5, y: 0.5), hasSubject: false, extraGood: false))
     }
 
     private func detectScene() {
@@ -1079,18 +1408,26 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         guard let data = photo.fileDataRepresentation(), let image = UIImage(data: data) else {
             DispatchQueue.main.async { self.showHint("照片处理失败") }; return
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let s = self else { return }
-            let edit = UIHostingController(rootView: EditView(
-                source: image,
-                onSave: { [weak self] finalImg in
-                    guard let s = self else { return }
-                    UIImageWriteToSavedPhotosAlbum(finalImg, s, #selector(s.imageSaved(_:didFinishSavingWithError:contextInfo:)), nil)
-                },
-                onCancel: { [weak self] in self?.dismiss(animated: true) }
-            ))
-            edit.modalPresentationStyle = .fullScreen
-            s.present(edit, animated: true)
+        let mode = self.sceneMode
+        let tilt = self.deviceTilt
+        // 后台做 Vision 静态分析，主线程弹出结果页
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let analysis = CompositionAnalyzer.shared.analyze(image, mode: mode, tilt: tilt)
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                let result = UIHostingController(rootView: AnalysisView(
+                    image: image,
+                    analysis: analysis,
+                    onRetake: { [weak self] in self?.dismiss(animated: true) },
+                    onSave: { [weak self] in
+                        guard let s = self else { return }
+                        // 保存原图到相册，随后进比例/水印出片页
+                        UIImageWriteToSavedPhotosAlbum(image, s, #selector(s.imageSaved(_:didFinishSavingWithError:contextInfo:)), nil)
+                    }
+                ))
+                result.modalPresentationStyle = .fullScreen
+                s.present(result, animated: true)
+            }
         }
     }
     @objc private func imageSaved(_ image: UIImage, didFinishSavingWithError error: Error?, contextInfo: UnsafeRawPointer?) {
