@@ -32,6 +32,65 @@ final class CrashProbe {
     }
 }
 
+// MARK: - 自动更新：查 GitHub Releases 最新版本，发现新版弹提示，点一下调巨魔安装
+/// 配置区：仓库地址 + 当前版本。每次发新版，改这里两个值即可。
+private let UPDATE_REPO = "R-HUI777/poseguide"   // GitHub 仓库 owner/repo
+private let APP_VERSION = 9                       // 当前版本号（对应 Release tag 的数字，如 v10）
+
+struct UpdateInfo {
+    let version: Int
+    let tag: String
+    let ipaURL: String
+    let notes: String
+}
+
+final class UpdateChecker {
+    static let shared = UpdateChecker()
+
+    /// 查 GitHub 最新 Release。任何失败都静默返回 nil，绝不影响 App 使用。
+    func checkLatest(completion: @escaping (UpdateInfo?) -> Void) {
+        let api = "https://api.github.com/repos/\(UPDATE_REPO)/releases/latest"
+        guard let url = URL(string: api) else { completion(nil); return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: req) { data, response, _ in
+            guard let data = data,
+                  let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let tag = json["tag_name"] as? String else {
+                completion(nil); return
+            }
+            // 从 tag 里解析数字（支持 v10 / 10 / build10）
+            let digits = tag.filter { $0.isNumber }
+            guard let remote = Int(digits), remote > APP_VERSION else {
+                completion(nil); return
+            }
+            // 找 .ipa 附件
+            let assets = json["assets"] as? [[String: Any]] ?? []
+            var ipaURL: String? = nil
+            for a in assets {
+                if let name = a["name"] as? String, name.lowercased().hasSuffix(".ipa"),
+                   let dl = a["browser_download_url"] as? String {
+                    ipaURL = dl; break
+                }
+            }
+            guard let ipa = ipaURL else { completion(nil); return }
+            let notes = json["body"] as? String ?? ""
+            completion(UpdateInfo(version: remote, tag: tag, ipaURL: ipa, notes: notes))
+        }.resume()
+    }
+
+    /// 调用巨魔从直链安装。url 参数做百分号编码。
+    func install(_ info: UpdateInfo) {
+        guard let encoded = info.ipaURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "apple-magnifier://install?url=\(encoded)") else { return }
+        DispatchQueue.main.async {
+            UIApplication.shared.open(url, options: [:]) { _ in }
+        }
+    }
+}
+
 // MARK: - App 入口（干净启动，与旧版一致：不在 init 里做任何自定义操作）
 
 @main
@@ -47,6 +106,7 @@ struct PoseGuideApp: App {
 struct DiagnosticView: View {
     @State private var showCamera = false
     @State private var crashText: String? = nil
+    @State private var updateInfo: UpdateInfo? = nil
 
     var body: some View {
         ZStack {
@@ -84,7 +144,24 @@ struct DiagnosticView: View {
             }
             .padding()
         }
-        .onAppear { crashText = CrashProbe.shared.consume() }
+        .onAppear {
+            crashText = CrashProbe.shared.consume()
+            // 后台静默检查更新，失败无感
+            UpdateChecker.shared.checkLatest { info in
+                DispatchQueue.main.async { updateInfo = info }
+            }
+        }
+        .alert("发现新版本", isPresented: Binding(
+            get: { updateInfo != nil },
+            set: { if !$0 { updateInfo = nil } }
+        )) {
+            Button("稍后", role: .cancel) { updateInfo = nil }
+            Button("立即更新") {
+                if let u = updateInfo { UpdateChecker.shared.install(u) }
+            }
+        } message: {
+            Text("新版本 \(updateInfo?.tag ?? "") 已发布。\n点「立即更新」将跳转到巨魔安装，装完重新打开即可。\n\n\(String((updateInfo?.notes ?? "").prefix(120)))")
+        }
     }
 }
 
@@ -114,7 +191,25 @@ struct GuideResult {
     var subject: CGPoint = CGPoint(x: 0.5, y: 0.5)   // 主体上的目标圈中心(归一化,左上原点)
     var subjectRect: CGRect? = nil
     var hasSubject = false
+    var tilt: CGFloat = 0   // 画面倾斜角（度），全模式水平仪用
+    var poseJoints: [Int: CGPoint] = [:]  // 人像骨架关节点(归一化,左上原点)
 }
+
+/// 人像骨架关节点顺序（COCO 13 点）
+private let JOINT_ORDER: [VNHumanBodyPoseObservation.JointName] = [
+    .nose, .leftShoulder, .rightShoulder, .leftElbow, .rightElbow,
+    .leftWrist, .rightWrist, .leftHip, .rightHip, .leftKnee,
+    .rightKnee, .leftAnkle, .rightAnkle
+]
+/// 骨架连线（对应 JOINT_ORDER 下标）
+private let SKELETON: [(Int, Int)] = [
+    (0, 1), (0, 2), (1, 2),                    // 头 - 双肩
+    (1, 3), (3, 5),                            // 左臂
+    (2, 4), (4, 6),                            // 右臂
+    (1, 7), (2, 8), (7, 8),                    // 躯干
+    (7, 9), (9, 11),                           // 左腿
+    (8, 10), (10, 12)                          // 右腿
+]
 
 // MARK: - 炅图式构图绘制层：中央固定准星 + 主体目标圈
 
@@ -168,10 +263,28 @@ final class CompositionOverlayView: UIView {
         ctx.addRect(frameRect); ctx.strokePath()
         ctx.restoreGState()
 
-        // 2) 屏幕中央固定准星（炅图核心）
+        // 2) 三分线构图网格（炅图标志性九宫格）
+        drawGrid(ctx, frameRect)
+
+        // 3) 人像骨架引导线（炅图/可颂的人像姿势引导）
+        if sceneMode == .portrait && !result.poseJoints.isEmpty {
+            drawSkeleton(ctx, result.poseJoints, result.poseConns, frameRect)
+        }
+
+        // 4) 主体检测框（照片/通用模式的真实主体）
+        if let r = result.subjectRect {
+            drawSubjectBox(ctx, r, frameRect)
+        }
+
+        // 5) 水平仪（跟随重力的水平线 + 角度）
+        if abs(result.tilt) > 0.3 {
+            drawLevel(ctx, frameRect, tilt: result.tilt)
+        }
+
+        // 6) 屏幕中央固定准星（炅图核心）
         drawReticle(ctx, frameRect)
 
-        // 3) 主体目标圈（移动对准的靶心）
+        // 7) 主体目标圈（移动对准的靶心）
         if result.hasSubject {
             let center = viewPoint(result.subject)
             let ready = result.ready
@@ -181,6 +294,96 @@ final class CompositionOverlayView: UIView {
                 drawMoveHint(ctx, from: center, to: CGPoint(x: frameRect.midX, y: frameRect.midY), radius: radius)
             }
         }
+    }
+
+    /// 三分线九宫格（淡白虚线）
+    private func drawGrid(_ ctx: CGContext, _ r: CGRect) {
+        ctx.saveGState()
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.20).cgColor)
+        ctx.setLineWidth(1)
+        ctx.setLineDash(phase: 0, lengths: [4, 6])
+        for i in 1...2 {
+            let x = r.minX + r.width * CGFloat(i) / 3
+            let y = r.minY + r.height * CGFloat(i) / 3
+            ctx.move(to: CGPoint(x: x, y: r.minY)); ctx.addLine(to: CGPoint(x: x, y: r.maxY))
+            ctx.move(to: CGPoint(x: r.minX, y: y)); ctx.addLine(to: CGPoint(x: r.maxX, y: y))
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    /// 人像骨架：关节点 + 连线
+    private func drawSkeleton(_ ctx: CGContext, _ joints: [Int: CGPoint], _ conns: [(Int, Int)], _ r: CGRect) {
+        ctx.saveGState()
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.55).cgColor)
+        ctx.setLineWidth(2)
+        ctx.setLineCap(.round)
+        for (a, b) in conns {
+            guard let pa = joints[a], let pb = joints[b] else { continue }
+            let va = viewPoint(pa), vb = viewPoint(pb)
+            ctx.move(to: va); ctx.addLine(to: vb)
+        }
+        ctx.strokePath()
+        ctx.setFillColor(UIColor.white.withAlphaComponent(0.85).cgColor)
+        for (_, p) in joints {
+            let v = viewPoint(p)
+            ctx.fillEllipse(in: CGRect(x: v.x - 2.5, y: v.y - 2.5, width: 5, height: 5))
+        }
+        ctx.restoreGState()
+    }
+
+    /// 主体检测框 + 四角标记
+    private func drawSubjectBox(_ ctx: CGContext, _ nr: CGRect, _ r: CGRect) {
+        let tl = viewPoint(CGPoint(x: nr.minX, y: nr.minY))
+        let br = viewPoint(CGPoint(x: nr.maxX, y: nr.maxY))
+        let box = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+        guard box.width > 8, box.height > 8 else { return }
+        ctx.saveGState()
+        ctx.setStrokeColor(amber.withAlphaComponent(0.9).cgColor)
+        ctx.setLineWidth(2)
+        let corner = min(20, min(box.width, box.height) * 0.25)
+        let pts: [(CGPoint, CGFloat, CGFloat)] = [
+            (CGPoint(x: box.minX, y: box.minY), 1, 1),
+            (CGPoint(x: box.maxX, y: box.minY), -1, 1),
+            (CGPoint(x: box.minX, y: box.maxY), 1, -1),
+            (CGPoint(x: box.maxX, y: box.maxY), -1, -1)
+        ]
+        for (p, sx, sy) in pts {
+            ctx.move(to: CGPoint(x: p.x + sx * corner, y: p.y))
+            ctx.addLine(to: p)
+            ctx.addLine(to: CGPoint(x: p.x, y: p.y + sy * corner))
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    /// 水平仪：过画面中心、随设备倾角旋转的辅助线 + 角度数值
+    private func drawLevel(_ ctx: CGContext, _ r: CGRect, tilt: CGFloat) {
+        let c = CGPoint(x: r.midX, y: r.midY)
+        let rad = tilt * CGFloat.pi / 180
+        ctx.saveGState()
+        ctx.translateBy(x: c.x, y: c.y)
+        ctx.rotate(by: -rad)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.5).cgColor)
+        ctx.setLineWidth(1.5)
+        ctx.setLineDash(phase: 0, lengths: [10, 6])
+        let halfW = r.width * 0.42
+        ctx.move(to: CGPoint(x: -halfW, y: 0)); ctx.addLine(to: CGPoint(x: halfW, y: 0))
+        ctx.strokePath()
+        ctx.setLineDash(phase: 0, lengths: [])
+        // 两端小圆点
+        ctx.setFillColor(UIColor.white.withAlphaComponent(0.7).cgColor)
+        ctx.fillEllipse(in: CGRect(x: -halfW - 3, y: -3, width: 6, height: 6))
+        ctx.fillEllipse(in: CGRect(x: halfW - 3, y: -3, width: 6, height: 6))
+        ctx.restoreGState()
+        // 角度文字
+        let txt = String(format: "%.0f°", abs(tilt)) as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.85)
+        ]
+        let ts = txt.size(withAttributes: attrs)
+        txt.draw(at: CGPoint(x: c.x - ts.width / 2, y: c.y - 34), withAttributes: attrs)
     }
 
     /// 中央固定准星：十字 + 中心点
@@ -823,7 +1026,9 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         let rect = CGRect(x: bb.minX, y: 1 - bb.maxY, width: bb.width, height: bb.height)
         let area = bb.width * bb.height
         let goodSize = area > 0.08 && area < 0.7
-        publish(makeResult(subject: center, hasSubject: true, extraGood: goodSize, rect: rect))
+        var r = makeResult(subject: center, hasSubject: true, extraGood: goodSize, rect: rect)
+        r.tilt = deviceTilt
+        publish(r)
     }
 
     // 人像：Vision 姿态，圈套在髋中心
@@ -844,10 +1049,19 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             publish(makeResult(subject: CGPoint(x: 0.5, y: 0.5), hasSubject: false, extraGood: false))
             return
         }
+        // 收集骨架关节点（COCO 13 点）
+        var joints: [Int: CGPoint] = [:]
+        for (i, name) in JOINT_ORDER.enumerated() {
+            if let p = pt(name) { joints[i] = p }
+        }
         let hip = CGPoint(x: (lh.x + rh.x)/2, y: (lh.y + rh.y)/2)
         let bodyH = hip.y - nose.y
         let goodDist = bodyH > 0.18 && bodyH < 0.55
-        publish(makeResult(subject: hip, hasSubject: true, extraGood: goodDist))
+        var r = makeResult(subject: hip, hasSubject: true, extraGood: goodDist)
+        r.poseJoints = joints
+        r.poseConns = SKELETON
+        r.tilt = deviceTilt
+        publish(r)
     }
 
     // 风景：重力摆平
@@ -856,6 +1070,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         var r = GuideResult()
         r.hasSubject = true
         r.subject = CGPoint(x: 0.5, y: 1.0/3)
+        r.tilt = deviceTilt
         if flat {
             r.step = 4; r.ready = true
             r.title = "✓ 已摆平，可以拍"
