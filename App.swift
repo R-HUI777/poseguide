@@ -1355,6 +1355,17 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             recordingURL = url
             sessionQueue.async { [weak self] in
                 guard let s = self else { return }
+                // 懒加载麦克风（只在真正录制时碰，失败则静音录制，不影响视频）
+                if s.audioInput == nil {
+                    s.session.beginConfiguration()
+                    if let audioDev = AVCaptureDevice.default(for: .audio),
+                       let aIn = try? AVCaptureDeviceInput(device: audioDev),
+                       s.session.canAddInput(aIn) {
+                        s.session.addInput(aIn)
+                        s.audioInput = aIn
+                    }
+                    s.session.commitConfiguration()
+                }
                 s.movieOutput.startRecording(to: url, recordingDelegate: s)
             }
             isRecording = true
@@ -1418,15 +1429,9 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
                     self.videoOutput.setSampleBufferDelegate(self, queue: self.videoQueue)
                     self.session.addOutput(self.videoOutput)
                 }
-                // 视频录制输出 + 麦克风
+                // 视频录制输出（麦克风在真正开始录制时才懒加载，避免影响相机启动）
                 if self.session.canAddOutput(self.movieOutput) {
                     self.session.addOutput(self.movieOutput)
-                }
-                if let audioDev = AVCaptureDevice.default(for: .audio),
-                   let aIn = try? AVCaptureDeviceInput(device: audioDev),
-                   self.session.canAddInput(aIn) {
-                    self.session.addInput(aIn)
-                    self.audioInput = aIn
                 }
                 self.isConfigured = true
             }
