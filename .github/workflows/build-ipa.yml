@@ -1,16 +1,36 @@
 name: Build TrollStore IPA
 on: workflow_dispatch
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: macos-15-intel
     steps:
     - uses: actions/checkout@v4
-    - name: Install build tools
+    - name: Inject build number into app version
       run: |
-        brew unlink openssl@1.1 2>/dev/null || true
-        brew install xcodegen ldid || true
-        command -v xcodegen
-        command -v ldid
+        # 让 App 内版本号 = 本次编译序号，Release tag 也用它，形成自动更新闭环
+        sed -i '' "s/private let APP_VERSION = [0-9]*/private let APP_VERSION = ${{ github.run_number }}/" PoseGuide/App.swift
+    - name: Install build tools (prebuilt binaries, no Homebrew)
+      run: |
+        # Intel runner 的 Homebrew 是 Tier3（全部源码编译：automake/openssl 常因
+        # ftp.gnu.org 超时或锁冲突失败）。改用官方预编译二进制，彻底绕开 Homebrew。
+        mkdir -p tools
+        # xcodegen：官方 release 预编译包，内含 bin/xcodegen + SettingPresets
+        curl -fL --retry 3 --connect-timeout 20 -o tools/xcodegen.zip \
+          https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+        unzip -q tools/xcodegen.zip -d tools/xg
+        chmod +x tools/xg/xcodegen/bin/xcodegen
+        # ldid：Procursus 官方预编译（Intel x86_64），用于 TrollStore 假签名
+        curl -fL --retry 3 --connect-timeout 20 -o tools/ldid \
+          https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64
+        chmod +x tools/ldid
+        # 自检：能打印版本/用法说明二进制可用（缺动态库会在此暴露）
+        tools/xg/xcodegen/bin/xcodegen --version
+        tools/ldid 2>&1 | head -n 2 || true
+        # 暴露给后续步骤
+        echo "$PWD/tools/xg/xcodegen/bin" >> "$GITHUB_PATH"
+        echo "$PWD/tools" >> "$GITHUB_PATH"
     - run: xcodegen generate
     - run: xcodebuild -project PoseGuide.xcodeproj -scheme PoseGuide -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$PWD/build/PoseGuide.xcarchive" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" archive
     - run: |
@@ -20,6 +40,18 @@ jobs:
         mkdir -p Payload && cp -R "$APP" Payload/PoseGuide.app
         zip -qry PoseGuide-TrollStore.ipa Payload
         unzip -t PoseGuide-TrollStore.ipa
+    - name: Publish GitHub Release (for in-app auto update)
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        TAG="v${{ github.run_number }}"
+        NOTES="构图教练自动构建 #${{ github.run_number }}"
+        # 已存在则先删 tag，再重建，避免 re-run 冲突
+        gh release delete "$TAG" -y 2>/dev/null || true
+        git push origin ":refs/tags/$TAG" 2>/dev/null || true
+        gh release create "$TAG" PoseGuide-TrollStore.ipa \
+          --title "构图教练 $TAG" --notes "$NOTES" || {
+          echo "release create failed (non-fatal)"; }
     - uses: actions/upload-artifact@v4
       with:
         name: IPA
