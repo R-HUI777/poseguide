@@ -1572,14 +1572,14 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private func targetBoxFor(_ mode: SceneMode) -> CGRect {
         switch mode {
         case .portrait:
-            // 主体放在左三分点，竖构图（眼睛略高于上三分线）
-            return CGRect(x: 0.10, y: 0.12, width: 0.30, height: 0.62)
+            // 主体放在左三分点，竖构图（收紧尺寸，避免框过大）
+            return CGRect(x: 0.13, y: 0.18, width: 0.26, height: 0.54)
         case .scene:
             // 风景：地平线落在下三分之一，推荐一个横向区域
-            return CGRect(x: 0.08, y: 0.52, width: 0.84, height: 0.18)
+            return CGRect(x: 0.10, y: 0.54, width: 0.80, height: 0.14)
         case .object:
-            // 物品：居中方框
-            return CGRect(x: 0.30, y: 0.28, width: 0.40, height: 0.44)
+            // 物品：居中方框（收紧尺寸）
+            return CGRect(x: 0.34, y: 0.32, width: 0.32, height: 0.36)
         }
     }
     private func targetTitleFor(_ mode: SceneMode) -> String {
@@ -1592,25 +1592,27 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
 
     private func publish(_ r: GuideResult) {
         var out = r
-        // 平滑：α=0.25，主体框/中心稳定不飘
-        let a: CGFloat = 0.25
+        // 原始检测框面积（只用于"太小/太满"判断，不参与绘制）
+        let rawArea = r.subjectBox.width * r.subjectBox.height
+
+        // 强平滑：α=0.12 + 死区 0.004，中心稳定不抖
+        let a: CGFloat = 0.12
         if r.hasSubject {
             if !smoothInit {
                 smoothCenter = r.subject
-                if r.subjectBox != .zero { smoothBox = r.subjectBox }
                 smoothInit = true
             } else {
-                smoothCenter = CGPoint(x: smoothCenter.x + (r.subject.x - smoothCenter.x) * a,
-                                       y: smoothCenter.y + (r.subject.y - smoothCenter.y) * a)
-                if r.subjectBox != .zero {
-                    smoothBox = CGRect(x: smoothBox.minX + (r.subjectBox.minX - smoothBox.minX) * a,
-                                       y: smoothBox.minY + (r.subjectBox.minY - smoothBox.minY) * a,
-                                       width: smoothBox.width + (r.subjectBox.width - smoothBox.width) * a,
-                                       height: smoothBox.height + (r.subjectBox.height - smoothBox.height) * a)
-                }
+                let dx = r.subject.x - smoothCenter.x
+                let dy = r.subject.y - smoothCenter.y
+                // 死区：微小抖动直接忽略，不累积
+                if abs(dx) > 0.004 { smoothCenter.x += dx * a }
+                if abs(dy) > 0.004 { smoothCenter.y += dy * a }
             }
             out.subject = smoothCenter
-            if r.subjectBox != .zero { out.subjectBox = smoothBox }
+            // 主体框用固定尺寸（以推荐框为基准），只跟随中心移动，尺寸恒定不跳、不占满全屏
+            let ts = targetBoxFor(sceneMode)
+            let w = ts.width * 1.05, h = ts.height * 1.05
+            out.subjectBox = CGRect(x: smoothCenter.x - w/2, y: smoothCenter.y - h/2, width: w, height: h)
         } else {
             smoothInit = false
         }
@@ -1640,7 +1642,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             let dx = c.x - tc.x, dy = c.y - tc.y
             let inX = abs(dx) < tb.width * 0.5
             let inY = abs(dy) < tb.height * 0.5
-            let area = out.subjectBox.width * out.subjectBox.height
+            let area = rawArea
             let who = sceneMode == .portrait ? "人" : "物品"
             if inX && inY && area >= 0.04 && area <= 0.55 {
                 out.ready = true
