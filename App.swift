@@ -474,7 +474,7 @@ final class CompositionOverlayView: UIView {
         ctx.saveGState()
         let col = ready ? greenC : amber
         ctx.setStrokeColor(col.cgColor)
-        ctx.setLineWidth(ready ? 3 : 2)
+        ctx.setLineWidth(ready ? 3.0 : 2.0)
 
         // 虚线矩形
         let path = UIBezierPath(roundedRect: box, cornerRadius: 12)
@@ -485,8 +485,8 @@ final class CompositionOverlayView: UIView {
         // 四角加重（对焦框角标）
         ctx.setLineDash(phase: 0, lengths: [])
         ctx.setLineWidth(3.5)
-        let k = min(22, box.width * 0.28)
-        let corners = [
+        let k: CGFloat = min(22, box.width * 0.28)
+        let corners: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
             (box.minX, box.minY, 1, 1), (box.maxX, box.minY, -1, 1),
             (box.minX, box.maxY, 1, -1), (box.maxX, box.maxY, -1, -1)
         ]
@@ -505,11 +505,13 @@ final class CompositionOverlayView: UIView {
                 .font: font, .foregroundColor: UIColor.black
             ]
             let tw = text.size(withAttributes: attrs).width
-            let tagW = tw + 20, tagH = 22
+            let tagW: CGFloat = tw + 20
+            let tagH: CGFloat = 22
             let tagX = box.midX - tagW / 2
             let tagY = box.minY - tagH - 6
             ctx.setFillColor(col.cgColor)
-            ctx.fill(UIBezierPath(roundedRect: CGRect(x: tagX, y: tagY, width: tagW, height: tagH), cornerRadius: 11).cgPath)
+            ctx.addPath(UIBezierPath(roundedRect: CGRect(x: tagX, y: tagY, width: tagW, height: tagH), cornerRadius: 11).cgPath)
+            ctx.fillPath()
             text.draw(at: CGPoint(x: tagX + 10, y: tagY + 3), withAttributes: attrs)
         }
 
