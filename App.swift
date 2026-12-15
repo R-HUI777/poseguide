@@ -53,7 +53,7 @@ struct DiagnosticView: View {
             Color(red: 0.07, green: 0.07, blue: 0.09).ignoresSafeArea(.all)
             VStack(spacing: 18) {
                 Text("构图教练").font(.largeTitle).fontWeight(.bold).foregroundColor(.white)
-                Text("新版 v8 · 12/14").font(.caption).fontWeight(.bold).foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.34))
+                Text("新版 v9 · 12/15").font(.caption).fontWeight(.bold).foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.34))
                 Text("点按钮进相机 · 若闪退重开看红字").font(.subheadline).foregroundColor(.gray)
 
                 if let t = crashText {
@@ -504,6 +504,13 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         shutterButton.addTarget(self, action: #selector(shutterDown), for: .touchDown)
         shutterButton.addTarget(self, action: #selector(shutterUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
         shutterButton.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
+
+        // 关键修复：四个控件必须先加入视图层级，否则下方约束因"无共同祖先"抛异常 → 一进相机就 SIGABRT 闪退
+        view.addSubview(aiButton)
+        view.addSubview(modeButton)
+        view.addSubview(flipButton)
+        view.addSubview(shutterButton)
+        view.bringSubviewToFront(flashView)  // 闪光层保持最上方
 
         let allViews: [UIView] = [tutorialCard, stepLabel, titleLabel, descLabel, hintLabel,
                                   aiButton, modeButton, flipButton, shutterButton]
