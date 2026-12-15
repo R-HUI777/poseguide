@@ -680,15 +680,16 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             settingTopBtn.widthAnchor.constraint(equalToConstant: 38),
             settingTopBtn.heightAnchor.constraint(equalToConstant: 38),
 
-            // 工具栏
-            toolRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            toolRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-            toolRow.heightAnchor.constraint(equalToConstant: 56),
-            // 模式 tab
+            // 模式 tab：锚定到底部快门上方，给整条垂直链一个确定的底部端点
             tabRow.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tabRow.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            tabRow.topAnchor.constraint(equalTo: toolRow.bottomAnchor, constant: 4),
+            tabRow.bottomAnchor.constraint(equalTo: shutterButton.topAnchor, constant: -8),
             tabRow.heightAnchor.constraint(equalToConstant: 30),
+            // 工具栏：锚定到 tab 上方
+            toolRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            toolRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            toolRow.bottomAnchor.constraint(equalTo: tabRow.topAnchor, constant: -4),
+            toolRow.heightAnchor.constraint(equalToConstant: 56),
 
             // 底部三控件
             leftBtn.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 26),
