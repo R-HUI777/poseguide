@@ -880,6 +880,185 @@ struct PoseLibraryView: View {
     }
 }
 
+/// 指定圆角扩展（底部弹窗用顶部圆角）
+extension View {
+    func cornerRadius(_ radius: CGFloat, corners: UIRectCorner) -> some View {
+        clipShape(RoundedCornerShape(radius: radius, corners: corners))
+    }
+}
+struct RoundedCornerShape: Shape {
+    var radius: CGFloat
+    var corners: UIRectCorner
+    func path(in rect: CGRect) -> Path {
+        let path = UIBezierPath(roundedRect: rect, byRoundingCorners: corners,
+                                cornerRadii: CGSize(width: radius, height: radius))
+        return Path(path.cgPath)
+    }
+}
+
+/// 炅图样式：底部弹出的「推荐姿势」卡片（标签筛选 + 姿势网格）
+struct PoseSheetView: View {
+    let mode: SceneMode
+    var onClose: () -> Void
+    @State private var tab = 0
+    @State private var picked: PoseItem?
+    private let cats = ["全部", "全身", "七分", "半身", "特写"]
+    private let accent = Color(red: 1.0, green: 0.78, blue: 0.34)
+    private var items: [PoseItem] {
+        let base = POSE_LIBRARY.filter { mode == .scene ? $0.category == "风景" : (mode == .object ? $0.category == "物品" : $0.category == "人像") }
+        return base.isEmpty ? POSE_LIBRARY : base
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            VStack(spacing: 12) {
+                // 拖拽条 + 标题
+                Capsule().fill(Color.white.opacity(0.3)).frame(width: 36, height: 4)
+                HStack {
+                    Text("推荐姿势").font(.headline).foregroundColor(.white)
+                    Spacer()
+                    Button(action: onClose) { Image(systemName: "xmark").foregroundColor(.white.opacity(0.7)) }
+                }
+                Text("识别到「\(mode == .scene ? "室外" : "室内")」，适合的姿势排在前面")
+                    .font(.caption).foregroundColor(.white.opacity(0.6)).frame(maxWidth: .infinity, alignment: .leading)
+
+                // 标签筛选
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(0..<cats.count, id: \.self) { i in
+                            Button(action: { tab = i }) {
+                                Text(cats[i]).font(.caption).padding(.horizontal, 14).padding(.vertical, 6)
+                                    .background(tab == i ? accent : Color.white.opacity(0.12))
+                                    .foregroundColor(tab == i ? .black : .white).cornerRadius(15)
+                            }
+                        }
+                    }
+                }
+
+                // 姿势网格
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                        ForEach(items) { item in
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack(alignment: .topLeading) {
+                                    RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.1))
+                                        .frame(height: 120)
+                                        .overlay(Image(systemName: item.icon).font(.system(size: 40)).foregroundColor(accent.opacity(0.8)))
+                                    Text("适合").font(.caption2).bold().padding(.horizontal, 8).padding(.vertical, 3)
+                                        .background(accent).foregroundColor(.black).cornerRadius(8).padding(6)
+                                }
+                                Text(item.title).font(.subheadline).foregroundColor(.white)
+                                Text(item.points.first ?? "").font(.caption2).foregroundColor(.white.opacity(0.6))
+                                    .lineLimit(1)
+                            }
+                            .onTapGesture { picked = item }
+                        }
+                    }
+                }.frame(height: 280)
+
+                if let p = picked {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(p.title).font(.subheadline).bold().foregroundColor(accent)
+                        ForEach(p.points, id: \.self) { pt in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text("•").foregroundColor(accent)
+                                Text(pt).font(.caption).foregroundColor(.white.opacity(0.85))
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding().background(Color.white.opacity(0.07)).cornerRadius(10)
+                }
+
+                HStack(spacing: 12) {
+                    Button(action: onClose) {
+                        Text("跳过，直接构图").font(.subheadline).foregroundColor(.white)
+                            .frame(maxWidth: .infinity).padding(.vertical, 12)
+                            .background(Color.white.opacity(0.12)).cornerRadius(22)
+                    }
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 16)
+            .background(Color(red: 0.11, green: 0.11, blue: 0.12))
+            .cornerRadius(22, corners: [.topLeft, .topRight])
+        }
+    }
+}
+
+/// 炅图样式：底部弹出的「智能滤镜推荐」面板（横向缩略图 + 强度滑杆 + 对比）
+struct FilterPanelView: View {
+    var onClose: () -> Void
+    @State private var selected = 0
+    @State private var intensity: Double = 0.85
+    private let accent = Color(red: 1.0, green: 0.78, blue: 0.34)
+    private let filters = FilmFilter.allCases
+    var body: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            VStack(spacing: 12) {
+                Capsule().fill(Color.white.opacity(0.3)).frame(width: 36, height: 4)
+                HStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles").foregroundColor(accent)
+                        Text("智能推荐").font(.headline).foregroundColor(.white)
+                    }
+                    Text("日常 · 色彩偏淡 → 清透").font(.caption).foregroundColor(.white.opacity(0.6))
+                    Spacer()
+                    Button(action: onClose) { Image(systemName: "xmark").foregroundColor(.white.opacity(0.7)) }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(0..<filters.count, id: \.self) { i in
+                            VStack(spacing: 6) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 10).fill(filterTint(i))
+                                        .frame(width: 68, height: 68)
+                                    if selected == i {
+                                        RoundedRectangle(cornerRadius: 10).stroke(accent, lineWidth: 2.5).frame(width: 68, height: 68)
+                                    }
+                                }
+                                Text(filters[i].label).font(.caption2)
+                                    .foregroundColor(selected == i ? accent : .white.opacity(0.75))
+                            }.onTapGesture { selected = i }
+                        }
+                    }
+                }
+
+                HStack {
+                    Text("强度").font(.caption).foregroundColor(.white.opacity(0.7))
+                    Slider(value: $intensity, in: 0...1).accentColor(accent)
+                    Text("\(Int(intensity * 100))").font(.caption).foregroundColor(accent).frame(width: 30)
+                }
+
+                HStack(spacing: 12) {
+                    Button(action: onClose) {
+                        HStack(spacing: 6) { Image(systemName: "xmark"); Text("关闭推荐") }
+                            .font(.subheadline).foregroundColor(.white)
+                            .frame(maxWidth: .infinity).padding(.vertical, 12)
+                            .background(Color.white.opacity(0.12)).cornerRadius(22)
+                    }
+                    Button(action: onClose) {
+                        HStack(spacing: 6) { Image(systemName: "arrow.left.and.right"); Text("对比") }
+                            .font(.subheadline).foregroundColor(.black)
+                            .frame(maxWidth: .infinity).padding(.vertical, 12)
+                            .background(accent).cornerRadius(22)
+                    }
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 16)
+            .background(Color(red: 0.11, green: 0.11, blue: 0.12))
+            .cornerRadius(22, corners: [.topLeft, .topRight])
+        }
+    }
+    private func filterTint(_ i: Int) -> Color {
+        let palette: [Color] = [.gray, .cyan.opacity(0.6), .orange.opacity(0.7), .yellow.opacity(0.5),
+                                .purple.opacity(0.6), .green.opacity(0.5), .pink.opacity(0.6), .blue.opacity(0.6),
+                                .orange, .red.opacity(0.6)]
+        return palette[i % palette.count]
+    }
+}
+
 /// 专业编辑页：胶片滤镜 + AI修图 + 水印三模板 + 社媒尺寸（全部实时预览）
 struct ProEditView: View {
     let source: UIImage
@@ -1291,43 +1470,57 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private var rawOn = false
     private var liveOn = false
 
-    // ===== 原生相机 UI =====
+    // ===== 炅图相机风格 UI =====
     private let previewBox = UIView()          // 全屏取景
     private let overlayView = CompositionOverlayView()
     private let flashView = UIView()
-    private let topTools = UIView()            // 顶部工具栏容器
-    private let flashBtn = UIButton(type: .system)
-    private let timerBtn = UIButton(type: .system)
-    private let exposureLabel = UILabel()
-    private let expandBtn = UIButton(type: .system)
-    private let rawBtn = UIButton(type: .system)
-    private let liveBtn = UIButton(type: .system)
-    private var extraToolsVisible = false
-    private let gridBtn = UIButton(type: .system)
-    private let aiToggleBtn = UIButton(type: .system)
-    private let levelBtn = UIButton(type: .system)
-    private let goldenBtn = UIButton(type: .system)      // 黄金分割
-    private let levelRingBtn = UIButton(type: .system)   // 陀螺仪水平环
-    private let poseBtn = UIButton(type: .system)        // 姿势参考入口
 
-    private let zoomCapsule = UIView()         // .5 / 1x / 2 / 3
+    // 顶部模式胶囊：灵图人像构图 / 风景构图 / 通用构图（可点切换）
+    private let modeCapsule = UIView()
+    private let modeIcon = UIImageView()
+    private let modeTitle = UILabel()
+    private let modeSub = UILabel()
+    private let modeArrow = UIImageView()
+    private var composeMode = 0                // 0人像 1风景 2通用
+
+    // 取景区浮层
+    private let flashBtn = UIButton(type: .system)     // 左上闪光灯圆钮
+    private let settingsBtn = UIButton(type: .system)  // 右上设置齿轮圆钮
+    private let poseBtn = UIButton(type: .system)      // "选姿势"胶囊
+    private let guideTextLabel = UILabel()             // 胶囊副标题（底层引用）
+    private let aiBadge = UILabel()                    // 保留状态位（底层/校验引用）
+
+    // 焦距 .5 / 1x / 2 / 3
+    private let zoomCapsule = UIView()
     private var zoomButtons: [UIButton] = []
-    private var zoomIndex = 1                  // 默认 1x
+    private var zoomIndex = 1
 
-    private let modeScrollView = UIScrollView()// 模式横滑
-    private let modeStack = UIStackView()
-    private var modeButtons: [UIButton] = []
-    private let nativeModes = ["动作", "电影效果", "视频", "照片", "人像", "全景"]
-    private var nativeModeIndex = 3            // 默认"照片"
+    // 工具栏行：选择主体 / 调色盘 / 比例 / 翻转
+    private let toolRow = UIStackView()
+    private let selectSubjectBtn = UIButton(type: .system)
+    private let paletteBtn = UIButton(type: .system)
+    private let ratioBtn = UIButton(type: .system)
+    private let flipBtn = UIButton(type: .system)
+    private var ratioIndex = 0                 // 0=3:4 1=1:1 2=9:16 3=原图
+    private let ratioLabels = ["3:4", "1:1", "9:16", "原图"]
 
-    private let bottomBar = UIView()
+    // 快门行：滤镜球 / 大白圆快门 / AI构图
+    private let filterBallBtn = UIButton(type: .system)
+    private let shutterButton = UIButton(type: .custom)
+    private let aiComposeBtn = UIButton(type: .system)
+
+    // 底部五宫格：相册 / 广场 / 相机 / 签到 / 我的
+    private let bottomTabs = UIStackView()
     private let albumBtn = UIButton(type: .system)
     private let albumThumb = UIImageView()
-    private let shutterButton = UIButton(type: .custom)
-    private let flipBtn = UIButton(type: .system)
+    private let squareBtn = UIButton(type: .system)
+    private let cameraTabBtn = UIButton(type: .system)
+    private let checkinBtn = UIButton(type: .system)
+    private let mineBtn = UIButton(type: .system)
 
-    private let aiBadge = UILabel()            // 顶部小标"AI构图 开"
-    private let guideTextLabel = UILabel()     // 取景区持续引导文字
+    // 记录原生模式索引（底层人像虚化判断依赖：4人像 / 1电影效果）
+    private var nativeModeIndex = 3
+
     private let hintLabel = UILabel()
     private var hintWork: DispatchWorkItem?
 
@@ -1371,13 +1564,12 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         previewBox.layer.insertSublayer(previewLayer, at: 0)
     }
 
-    // MARK: 原生相机界面
+    // MARK: 炅图相机界面
     private func setupUI() {
-        // 全屏取景
+        // ===== 全屏取景 =====
         view.addSubview(previewBox)
         previewBox.backgroundColor = UIColor(white: 0.07, alpha: 1)
         previewBox.clipsToBounds = true
-        overlayView.frame = previewBox.bounds
         previewBox.addSubview(overlayView)
 
         // 闪光白层
@@ -1387,91 +1579,59 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         flashView.isUserInteractionEnabled = false
         view.addSubview(flashView)
 
-        // AI 小标（时间戳下方）
+        // ===== 顶部模式胶囊： [图标] 灵图人像构图 / 识别人物，引导距离与姿势  ▾ =====
+        view.addSubview(modeCapsule)
+        modeCapsule.backgroundColor = UIColor.black.withAlphaComponent(0.72)
+        modeCapsule.layer.cornerRadius = 20
+        let capTap = UITapGestureRecognizer(target: self, action: #selector(tapModeCapsule))
+        modeCapsule.addGestureRecognizer(capTap)
+        modeCapsule.isUserInteractionEnabled = true
+
+        modeIcon.tintColor = yellow
+        if #available(iOS 13.0, *) { modeIcon.image = UIImage(systemName: "camera.aperture") }
+        modeCapsule.addSubview(modeIcon)
+
+        modeTitle.text = "灵图人像构图"
+        modeTitle.font = UIFont.systemFont(ofSize: 13, weight: .bold)
+        modeTitle.textColor = yellow
+        modeCapsule.addSubview(modeTitle)
+
+        // 副标题复用 guideTextLabel（底层 updateGuideText 会改它的文字）
+        guideTextLabel.text = "识别人物，引导距离与姿势"
+        guideTextLabel.font = UIFont.systemFont(ofSize: 11, weight: .medium)
+        guideTextLabel.textColor = UIColor.white.withAlphaComponent(0.85)
+        modeCapsule.addSubview(guideTextLabel)
+
+        modeArrow.tintColor = UIColor.white.withAlphaComponent(0.7)
+        if #available(iOS 13.0, *) { modeArrow.image = UIImage(systemName: "chevron.down") }
+        modeCapsule.addSubview(modeArrow)
+
+        // aiBadge 隐藏但保留（底层/校验引用，无视觉）
+        aiBadge.alpha = 0
         aiBadge.text = "✦ AI构图"
-        aiBadge.font = UIFont.systemFont(ofSize: 11, weight: .semibold)
-        aiBadge.textColor = .black
-        aiBadge.backgroundColor = yellow
-        aiBadge.textAlignment = .center
-        aiBadge.layer.cornerRadius = 9
-        aiBadge.clipsToBounds = true
         previewBox.addSubview(aiBadge)
 
-        // 持续引导文字（取景区上方居中）
-        guideTextLabel.text = "把主体放进取景区"
-        guideTextLabel.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
-        guideTextLabel.textColor = .white
-        guideTextLabel.textAlignment = .center
-        guideTextLabel.backgroundColor = UIColor.black.withAlphaComponent(0.5)
-        guideTextLabel.layer.cornerRadius = 13
-        guideTextLabel.clipsToBounds = true
-        previewBox.addSubview(guideTextLabel)
-
-        // ===== 顶部工具栏 =====
-        view.addSubview(topTools)
-        topTools.backgroundColor = UIColor.black.withAlphaComponent(0.35)
-
-        topIconBtn(flashBtn, symbol: "bolt.slash.fill")
+        // ===== 取景区左上角闪光灯圆钮 / 右上角设置圆钮 =====
+        roundBtn(flashBtn, symbol: "bolt.slash.fill")
         topBtnAction(flashBtn, #selector(toggleFlash))
-        topTools.addSubview(flashBtn)
+        previewBox.addSubview(flashBtn)
 
-        topIconBtn(timerBtn, symbol: "timer")
-        topBtnAction(timerBtn, #selector(toggleTimer))
-        topTools.addSubview(timerBtn)
+        roundBtn(settingsBtn, symbol: "gearshape.fill")
+        topBtnAction(settingsBtn, #selector(openSettings))
+        previewBox.addSubview(settingsBtn)
 
-        exposureLabel.text = "0.0"
-        exposureLabel.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
-        exposureLabel.textColor = yellow
-        exposureLabel.textAlignment = .center
-        let evTap = UITapGestureRecognizer(target: self, action: #selector(adjustExposure))
-        exposureLabel.isUserInteractionEnabled = true
-        exposureLabel.addGestureRecognizer(evTap)
-        topTools.addSubview(exposureLabel)
-
-        topIconBtn(expandBtn, symbol: "chevron.up")
-        topBtnAction(expandBtn, #selector(toggleExtraTools))
-        topTools.addSubview(expandBtn)
-
-        rawBtn.setTitle("RAW", for: .normal)
-        rawBtn.titleLabel?.font = UIFont.boldSystemFont(ofSize: 12)
-        rawBtn.tintColor = .white
-        rawBtn.layer.cornerRadius = 15
-        rawBtn.layer.borderWidth = 1.2
-        rawBtn.layer.borderColor = UIColor.white.cgColor
-        topBtnAction(rawBtn, #selector(toggleRAW))
-        topTools.addSubview(rawBtn)
-
-        topIconBtn(liveBtn, symbol: "circle.circle.fill")
-        topBtnAction(liveBtn, #selector(toggleLive))
-        topTools.addSubview(liveBtn)
-
-        // 展开的额外工具（网格/AI/水平仪）
-        topIconBtn(gridBtn, symbol: "grid")
-        topBtnAction(gridBtn, #selector(toggleGrid))
-        gridBtn.alpha = 0; topTools.addSubview(gridBtn)
-        topIconBtn(aiToggleBtn, symbol: "sparkles")
-        topBtnAction(aiToggleBtn, #selector(toggleAI))
-        aiToggleBtn.alpha = 0; topTools.addSubview(aiToggleBtn)
-        topIconBtn(levelBtn, symbol: "level")
-        topBtnAction(levelBtn, #selector(toggleLevel))
-        levelBtn.alpha = 0; topTools.addSubview(levelBtn)
-
-        topIconBtn(goldenBtn, symbol: "rectangle.split.3x3")
-        topBtnAction(goldenBtn, #selector(toggleGolden))
-        goldenBtn.alpha = 0; topTools.addSubview(goldenBtn)
-
-        topIconBtn(levelRingBtn, symbol: "circle.dashed")
-        topBtnAction(levelRingBtn, #selector(toggleLevelRing))
-        levelRingBtn.alpha = 0; topTools.addSubview(levelRingBtn)
-
-        topIconBtn(poseBtn, symbol: "figure.walk")
+        // ===== "选姿势"胶囊（取景区中上）=====
+        poseBtn.setTitle("⌖ 选姿势", for: .normal)
+        poseBtn.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        poseBtn.tintColor = .white
+        poseBtn.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        poseBtn.layer.cornerRadius = 16
         topBtnAction(poseBtn, #selector(openPoseLibrary))
-        poseBtn.alpha = 0; topTools.addSubview(poseBtn)
+        previewBox.addSubview(poseBtn)
 
-        // ===== 变焦胶囊 .5 / 1x / 2 / 3 =====
+        // ===== 焦距 .5 / 1x / 2 / 3 =====
         view.addSubview(zoomCapsule)
-        zoomCapsule.backgroundColor = UIColor.black.withAlphaComponent(0.45)
-        zoomCapsule.layer.cornerRadius = 18
+        zoomCapsule.backgroundColor = UIColor.clear
         for (i, z) in ["0.5", "1x", "2", "3"].enumerated() {
             let b = UIButton(type: .system)
             b.setTitle(z, for: .normal)
@@ -1482,50 +1642,82 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             zoomButtons.append(b)
         }
 
-        // ===== 模式横滑栏 =====
-        view.addSubview(modeScrollView)
-        modeScrollView.showsHorizontalScrollIndicator = false
-        modeScrollView.backgroundColor = .clear
-        modeStack.axis = .horizontal
-        modeStack.spacing = 24
-        modeStack.alignment = .center
-        modeScrollView.addSubview(modeStack)
-        for (i, name) in nativeModes.enumerated() {
-            let b = UIButton(type: .system)
-            b.setTitle(name, for: .normal)
-            b.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .medium)
-            b.tag = i
-            b.addTarget(self, action: #selector(tapNativeMode(_:)), for: .touchUpInside)
-            modeStack.addArrangedSubview(b)
-            modeButtons.append(b)
+        // ===== 工具栏行：选择主体 / 调色盘 / 比例 / 翻转 =====
+        view.addSubview(toolRow)
+        toolRow.axis = .horizontal
+        toolRow.distribution = .equalSpacing
+        toolRow.alignment = .center
+
+        toolItem(selectSubjectBtn, title: "选择主体", symbol: "person.crop.square")
+        topBtnAction(selectSubjectBtn, #selector(selectSubject))
+        toolRow.addArrangedSubview(selectSubjectBtn)
+
+        toolItem(paletteBtn, title: "调色盘", symbol: "square.grid.2x2.fill")
+        topBtnAction(paletteBtn, #selector(openFilterPanel))
+        toolRow.addArrangedSubview(paletteBtn)
+
+        toolItem(ratioBtn, title: "3:4", symbol: "rectangle")
+        topBtnAction(ratioBtn, #selector(changeRatio))
+        toolRow.addArrangedSubview(ratioBtn)
+
+        toolItem(flipBtn, title: "翻转", symbol: "arrow.triangle.2.circlepath.circle.fill")
+        topBtnAction(flipBtn, #selector(flip))
+        toolRow.addArrangedSubview(flipBtn)
+
+        // ===== 快门行：滤镜球 / 大白圆快门 / AI构图 =====
+        view.addSubview(filterBallBtn)
+        if #available(iOS 13.0, *) {
+            filterBallBtn.setImage(UIImage(systemName: "camera.filters"), for: .normal)
         }
+        filterBallBtn.tintColor = .white
+        filterBallBtn.backgroundColor = UIColor(white: 0.28, alpha: 1)
+        filterBallBtn.layer.cornerRadius = 22
+        topBtnAction(filterBallBtn, #selector(openFilterPanel))
 
-        // ===== 底部控制栏 =====
-        view.addSubview(bottomBar)
-        bottomBar.backgroundColor = UIColor.black.withAlphaComponent(0.28)
-
-        albumBtn.backgroundColor = UIColor(white: 0.2, alpha: 1)
-        albumBtn.layer.cornerRadius = 6
-        albumBtn.clipsToBounds = true
-        albumBtn.addSubview(albumThumb)
-        albumThumb.contentMode = .scaleAspectFill
-        albumThumb.clipsToBounds = true
-        albumThumb.backgroundColor = UIColor(white: 0.25, alpha: 1)
-        topBtnAction(albumBtn, #selector(openAlbum))
-        bottomBar.addSubview(albumBtn)
-        loadAlbumThumb()
-
+        view.addSubview(shutterButton)
         shutterButton.backgroundColor = .white
         shutterButton.layer.borderWidth = 3
         shutterButton.layer.borderColor = UIColor.clear.cgColor
         shutterButton.addTarget(self, action: #selector(shutterDown), for: .touchDown)
         shutterButton.addTarget(self, action: #selector(shutterUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
         shutterButton.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
-        bottomBar.addSubview(shutterButton)
 
-        topIconBtn(flipBtn, symbol: "arrow.triangle.2.circlepath.circle.fill")
-        topBtnAction(flipBtn, #selector(flip))
-        bottomBar.addSubview(flipBtn)
+        view.addSubview(aiComposeBtn)
+        aiComposeBtn.setTitle("✦ AI构图", for: .normal)
+        aiComposeBtn.titleLabel?.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
+        aiComposeBtn.tintColor = .white
+        topBtnAction(aiComposeBtn, #selector(tapAICompose))
+
+        // ===== 底部五宫格：相册 / 广场 / 相机 / 签到 / 我的 =====
+        view.addSubview(bottomTabs)
+        bottomTabs.axis = .horizontal
+        bottomTabs.distribution = .equalSpacing
+        bottomTabs.alignment = .center
+
+        // 相册（带最近一张缩略图）
+        albumBtn.backgroundColor = UIColor(white: 0.2, alpha: 1)
+        albumBtn.layer.cornerRadius = 7
+        albumBtn.clipsToBounds = true
+        albumBtn.addSubview(albumThumb)
+        albumThumb.contentMode = .scaleAspectFill
+        albumThumb.clipsToBounds = true
+        albumThumb.backgroundColor = UIColor(white: 0.25, alpha: 1)
+        topBtnAction(albumBtn, #selector(openAlbum))
+        bottomTabs.addArrangedSubview(albumBtn)
+        loadAlbumThumb()
+
+        tabItem(squareBtn, title: "广场", symbol: "square.grid.3x3.fill", tag: 0)
+        tabItem(cameraTabBtn, title: "相机", symbol: "camera.fill", tag: 1)
+        tabItem(checkinBtn, title: "签到", symbol: "calendar.badge.checkmark", tag: 2)
+        tabItem(mineBtn, title: "我的", symbol: "person.circle.fill", tag: 3)
+        squareBtn.addTarget(self, action: #selector(tapBottomTab(_:)), for: .touchUpInside)
+        cameraTabBtn.addTarget(self, action: #selector(tapBottomTab(_:)), for: .touchUpInside)
+        checkinBtn.addTarget(self, action: #selector(tapBottomTab(_:)), for: .touchUpInside)
+        mineBtn.addTarget(self, action: #selector(tapBottomTab(_:)), for: .touchUpInside)
+        bottomTabs.addArrangedSubview(squareBtn)
+        bottomTabs.addArrangedSubview(cameraTabBtn)
+        bottomTabs.addArrangedSubview(checkinBtn)
+        bottomTabs.addArrangedSubview(mineBtn)
 
         // 提示气泡
         hintLabel.textColor = .white
@@ -1537,12 +1729,12 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         hintLabel.alpha = 0
         view.addSubview(hintLabel)
 
-        // 所有参与约束的控件先入层级
-        let all: [UIView] = [previewBox, overlayView, flashView, aiBadge, guideTextLabel, topTools,
-                             flashBtn, timerBtn, exposureLabel, expandBtn, rawBtn, liveBtn,
-                             gridBtn, aiToggleBtn, levelBtn, goldenBtn, levelRingBtn, poseBtn,
-                             zoomCapsule, modeScrollView, modeStack,
-                             bottomBar, albumBtn, albumThumb, shutterButton, flipBtn, hintLabel]
+        // 所有参与约束的控件先关掉 autoresizing
+        let all: [UIView] = [previewBox, overlayView, flashView, modeCapsule, modeIcon, modeTitle,
+                             guideTextLabel, modeArrow, aiBadge, flashBtn, settingsBtn, poseBtn,
+                             zoomCapsule, toolRow, selectSubjectBtn, paletteBtn, ratioBtn, flipBtn,
+                             filterBallBtn, shutterButton, aiComposeBtn, bottomTabs, albumBtn,
+                             albumThumb, squareBtn, cameraTabBtn, checkinBtn, mineBtn, hintLabel]
         all.forEach { $0.translatesAutoresizingMaskIntoConstraints = false }
 
         let sa = view.safeAreaLayoutGuide
@@ -1552,105 +1744,107 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             previewBox.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             previewBox.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             previewBox.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            aiBadge.topAnchor.constraint(equalTo: sa.topAnchor, constant: 8),
+            aiBadge.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            aiBadge.widthAnchor.constraint(equalToConstant: 1),
+            aiBadge.heightAnchor.constraint(equalToConstant: 1),
 
-            // 顶部工具栏
-            topTools.topAnchor.constraint(equalTo: sa.topAnchor, constant: 4),
-            topTools.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            topTools.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            topTools.heightAnchor.constraint(equalToConstant: 44),
+            // 顶部模式胶囊（居中）
+            modeCapsule.topAnchor.constraint(equalTo: sa.topAnchor, constant: 10),
+            modeCapsule.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            modeCapsule.heightAnchor.constraint(equalToConstant: 42),
+            modeCapsule.widthAnchor.constraint(equalToConstant: 320),
+            modeIcon.leadingAnchor.constraint(equalTo: modeCapsule.leadingAnchor, constant: 12),
+            modeIcon.centerYAnchor.constraint(equalTo: modeCapsule.centerYAnchor),
+            modeIcon.widthAnchor.constraint(equalToConstant: 22),
+            modeIcon.heightAnchor.constraint(equalToConstant: 22),
+            modeTitle.leadingAnchor.constraint(equalTo: modeIcon.trailingAnchor, constant: 8),
+            modeTitle.topAnchor.constraint(equalTo: modeCapsule.topAnchor, constant: 5),
+            modeTitle.heightAnchor.constraint(equalToConstant: 16),
+            guideTextLabel.leadingAnchor.constraint(equalTo: modeTitle.leadingAnchor),
+            guideTextLabel.topAnchor.constraint(equalTo: modeTitle.bottomAnchor, constant: 1),
+            guideTextLabel.trailingAnchor.constraint(equalTo: modeArrow.leadingAnchor, constant: -6),
+            guideTextLabel.heightAnchor.constraint(equalToConstant: 14),
+            modeArrow.trailingAnchor.constraint(equalTo: modeCapsule.trailingAnchor, constant: -12),
+            modeArrow.centerYAnchor.constraint(equalTo: modeCapsule.centerYAnchor),
+            modeArrow.widthAnchor.constraint(equalToConstant: 12),
+            modeArrow.heightAnchor.constraint(equalToConstant: 12),
 
-            // 变焦胶囊（模式栏上方）
+            // 取景区左上闪光灯 / 右上设置（胶囊下方）
+            flashBtn.topAnchor.constraint(equalTo: modeCapsule.bottomAnchor, constant: 12),
+            flashBtn.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            flashBtn.widthAnchor.constraint(equalToConstant: 38),
+            flashBtn.heightAnchor.constraint(equalToConstant: 38),
+            settingsBtn.topAnchor.constraint(equalTo: modeCapsule.bottomAnchor, constant: 12),
+            settingsBtn.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            settingsBtn.widthAnchor.constraint(equalToConstant: 38),
+            settingsBtn.heightAnchor.constraint(equalToConstant: 38),
+
+            // "选姿势"胶囊（取景区中上）
+            poseBtn.topAnchor.constraint(equalTo: modeCapsule.bottomAnchor, constant: 12),
+            poseBtn.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            poseBtn.widthAnchor.constraint(equalToConstant: 96),
+            poseBtn.heightAnchor.constraint(equalToConstant: 32),
+
+            // 焦距胶囊
             zoomCapsule.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            zoomCapsule.bottomAnchor.constraint(equalTo: modeScrollView.topAnchor, constant: -14),
+            zoomCapsule.bottomAnchor.constraint(equalTo: toolRow.topAnchor, constant: -14),
             zoomCapsule.heightAnchor.constraint(equalToConstant: 36),
             zoomCapsule.widthAnchor.constraint(equalToConstant: 190),
 
-            // 模式横滑
-            modeScrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            modeScrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            modeScrollView.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -6),
-            modeScrollView.heightAnchor.constraint(equalToConstant: 34),
-            modeStack.leadingAnchor.constraint(equalTo: modeScrollView.leadingAnchor, constant: 16),
-            modeStack.trailingAnchor.constraint(equalTo: modeScrollView.trailingAnchor, constant: -16),
-            modeStack.topAnchor.constraint(equalTo: modeScrollView.topAnchor),
-            modeStack.bottomAnchor.constraint(equalTo: modeScrollView.bottomAnchor),
+            // 工具栏行（快门行上方）
+            toolRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            toolRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+            toolRow.bottomAnchor.constraint(equalTo: shutterButton.topAnchor, constant: -18),
+            toolRow.heightAnchor.constraint(equalToConstant: 44),
+            selectSubjectBtn.widthAnchor.constraint(equalToConstant: 60),
+            selectSubjectBtn.heightAnchor.constraint(equalToConstant: 44),
+            paletteBtn.widthAnchor.constraint(equalToConstant: 60),
+            paletteBtn.heightAnchor.constraint(equalToConstant: 44),
+            ratioBtn.widthAnchor.constraint(equalToConstant: 60),
+            ratioBtn.heightAnchor.constraint(equalToConstant: 44),
+            flipBtn.widthAnchor.constraint(equalToConstant: 60),
+            flipBtn.heightAnchor.constraint(equalToConstant: 44),
 
-            // 底部控制栏
-            bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomBar.bottomAnchor.constraint(equalTo: sa.bottomAnchor),
-            bottomBar.heightAnchor.constraint(equalToConstant: 96),
+            // 快门行：滤镜球 / 大白圆快门 / AI构图
+            shutterButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            shutterButton.widthAnchor.constraint(equalToConstant: 76),
+            shutterButton.heightAnchor.constraint(equalToConstant: 76),
+            shutterButton.bottomAnchor.constraint(equalTo: bottomTabs.topAnchor, constant: -12),
+            filterBallBtn.centerXAnchor.constraint(equalTo: view.leadingAnchor, constant: 62),
+            filterBallBtn.centerYAnchor.constraint(equalTo: shutterButton.centerYAnchor),
+            filterBallBtn.widthAnchor.constraint(equalToConstant: 44),
+            filterBallBtn.heightAnchor.constraint(equalToConstant: 44),
+            aiComposeBtn.centerXAnchor.constraint(equalTo: view.trailingAnchor, constant: -64),
+            aiComposeBtn.centerYAnchor.constraint(equalTo: shutterButton.centerYAnchor),
+            aiComposeBtn.widthAnchor.constraint(equalToConstant: 100),
+            aiComposeBtn.heightAnchor.constraint(equalToConstant: 40),
 
-            // 中央快门
-            shutterButton.centerXAnchor.constraint(equalTo: bottomBar.centerXAnchor),
-            shutterButton.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-            shutterButton.widthAnchor.constraint(equalToConstant: 72),
-            shutterButton.heightAnchor.constraint(equalToConstant: 72),
-
-            // 相册 / 翻转
-            albumBtn.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 22),
-            albumBtn.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-            albumBtn.widthAnchor.constraint(equalToConstant: 46),
-            albumBtn.heightAnchor.constraint(equalToConstant: 46),
+            // 底部五宫格
+            bottomTabs.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            bottomTabs.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            bottomTabs.bottomAnchor.constraint(equalTo: sa.bottomAnchor, constant: -6),
+            bottomTabs.heightAnchor.constraint(equalToConstant: 52),
+            albumBtn.widthAnchor.constraint(equalToConstant: 40),
+            albumBtn.heightAnchor.constraint(equalToConstant: 40),
             albumThumb.topAnchor.constraint(equalTo: albumBtn.topAnchor),
             albumThumb.leadingAnchor.constraint(equalTo: albumBtn.leadingAnchor),
             albumThumb.trailingAnchor.constraint(equalTo: albumBtn.trailingAnchor),
             albumThumb.bottomAnchor.constraint(equalTo: albumBtn.bottomAnchor),
-            flipBtn.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -22),
-            flipBtn.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-            flipBtn.widthAnchor.constraint(equalToConstant: 44),
-            flipBtn.heightAnchor.constraint(equalToConstant: 44),
-
-            // AI 小标
-            aiBadge.topAnchor.constraint(equalTo: topTools.bottomAnchor, constant: 8),
-            aiBadge.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            aiBadge.widthAnchor.constraint(equalToConstant: 66),
-            aiBadge.heightAnchor.constraint(equalToConstant: 18),
-
-            // 持续引导文字（AI 小标右侧同一行）
-            guideTextLabel.topAnchor.constraint(equalTo: topTools.bottomAnchor, constant: 6),
-            guideTextLabel.leadingAnchor.constraint(equalTo: aiBadge.trailingAnchor, constant: 8),
-            guideTextLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            guideTextLabel.heightAnchor.constraint(equalToConstant: 28),
+            squareBtn.widthAnchor.constraint(equalToConstant: 52),
+            squareBtn.heightAnchor.constraint(equalToConstant: 52),
+            cameraTabBtn.widthAnchor.constraint(equalToConstant: 52),
+            cameraTabBtn.heightAnchor.constraint(equalToConstant: 52),
+            checkinBtn.widthAnchor.constraint(equalToConstant: 52),
+            checkinBtn.heightAnchor.constraint(equalToConstant: 52),
+            mineBtn.widthAnchor.constraint(equalToConstant: 52),
+            mineBtn.heightAnchor.constraint(equalToConstant: 52),
 
             // 提示
             hintLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            hintLabel.bottomAnchor.constraint(equalTo: modeScrollView.topAnchor, constant: -70)
+            hintLabel.bottomAnchor.constraint(equalTo: zoomCapsule.topAnchor, constant: -12)
         ]
-        // 顶部 6 按钮等分布局
-        let topRow: [UIView] = [flashBtn, timerBtn, exposureLabel, expandBtn, rawBtn, liveBtn]
-        for (i, b) in topRow.enumerated() {
-            cs.append(b.centerYAnchor.constraint(equalTo: topTools.centerYAnchor))
-            if i == 0 {
-                cs.append(b.leadingAnchor.constraint(equalTo: topTools.leadingAnchor, constant: 16))
-                cs.append(b.widthAnchor.constraint(equalToConstant: 34))
-            } else if b === exposureLabel {
-                cs.append(b.widthAnchor.constraint(equalToConstant: 40))
-                cs.append(b.leadingAnchor.constraint(equalTo: timerBtn.trailingAnchor, constant: 6))
-            } else if b === expandBtn {
-                cs.append(b.centerXAnchor.constraint(equalTo: topTools.centerXAnchor))
-                cs.append(b.widthAnchor.constraint(equalToConstant: 34))
-            } else if b === rawBtn {
-                cs.append(b.widthAnchor.constraint(equalToConstant: 46))
-                cs.append(b.trailingAnchor.constraint(equalTo: liveBtn.leadingAnchor, constant: -12))
-            } else if b === liveBtn {
-                cs.append(b.widthAnchor.constraint(equalToConstant: 34))
-                cs.append(b.trailingAnchor.constraint(equalTo: topTools.trailingAnchor, constant: -16))
-            } else {
-                cs.append(b.widthAnchor.constraint(equalToConstant: 34))
-                cs.append(b.leadingAnchor.constraint(equalTo: flashBtn.trailingAnchor, constant: 8))
-            }
-            cs.append(b.heightAnchor.constraint(equalToConstant: 34))
-        }
-        // 展开工具：藏在 expandBtn 下方一排（6 个：网格/AI/水平仪/黄金分割/水平环/姿势）
-        let extraRow: [UIView] = [gridBtn, aiToggleBtn, levelBtn, goldenBtn, levelRingBtn, poseBtn]
-        for (i, b) in extraRow.enumerated() {
-            cs.append(b.topAnchor.constraint(equalTo: topTools.bottomAnchor, constant: 6))
-            cs.append(b.widthAnchor.constraint(equalToConstant: 36))
-            cs.append(b.heightAnchor.constraint(equalToConstant: 36))
-            cs.append(b.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12 + CGFloat(i) * 42))
-        }
-        // 变焦 4 等分
+        // 焦距 4 等分
         for (i, b) in zoomButtons.enumerated() {
             cs.append(b.topAnchor.constraint(equalTo: zoomCapsule.topAnchor))
             cs.append(b.bottomAnchor.constraint(equalTo: zoomCapsule.bottomAnchor))
@@ -1661,11 +1855,42 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         refreshAll()
     }
 
-    // MARK: 工具按钮样式
+    // 圆钮样式（左上闪光灯 / 右上设置）
+    private func roundBtn(_ b: UIButton, symbol: String) {
+        if #available(iOS 13.0, *) { b.setImage(UIImage(systemName: symbol), for: .normal) }
+        b.tintColor = .white
+        b.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        b.layer.cornerRadius = 19
+        b.clipsToBounds = true
+    }
+
+    // 工具栏图标+文字（图上文下）
+    private func toolItem(_ b: UIButton, title: String, symbol: String) {
+        if #available(iOS 13.0, *) { b.setImage(UIImage(systemName: symbol), for: .normal) }
+        b.setTitle(title, for: .normal)
+        b.titleLabel?.font = UIFont.systemFont(ofSize: 10, weight: .medium)
+        b.tintColor = .white
+        b.setTitleColor(.white, for: .normal)
+        b.contentHorizontalAlignment = .center
+        b.imageView?.contentMode = .scaleAspectFit
+        b.contentEdgeInsets = UIEdgeInsets(top: 2, left: 0, bottom: -14, right: 0)
+        b.titleEdgeInsets = UIEdgeInsets(top: 16, left: -20, bottom: 0, right: 0)
+    }
+
+    // 底部五宫格项
+    private func tabItem(_ b: UIButton, title: String, symbol: String, tag: Int) {
+        b.tag = tag
+        if #available(iOS 13.0, *) { b.setImage(UIImage(systemName: symbol), for: .normal) }
+        b.setTitle(title, for: .normal)
+        b.titleLabel?.font = UIFont.systemFont(ofSize: 10, weight: .medium)
+        b.tintColor = UIColor.white.withAlphaComponent(0.65)
+        b.setTitleColor(UIColor.white.withAlphaComponent(0.65), for: .normal)
+        b.contentEdgeInsets = UIEdgeInsets(top: 2, left: 0, bottom: -12, right: 0)
+        b.titleEdgeInsets = UIEdgeInsets(top: 14, left: -18, bottom: 0, right: 0)
+    }
+
     private func topIconBtn(_ b: UIButton, symbol: String) {
-        if #available(iOS 13.0, *) {
-            b.setImage(UIImage(systemName: symbol), for: .normal)
-        }
+        if #available(iOS 13.0, *) { b.setImage(UIImage(systemName: symbol), for: .normal) }
         b.tintColor = .white
         b.backgroundColor = UIColor.black.withAlphaComponent(0.35)
         b.layer.cornerRadius = 17
@@ -1702,54 +1927,55 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     }
 
     private func refreshAll() {
-        // 原生模式高亮（选中黄）
-        for (i, b) in modeButtons.enumerated() {
-            let on = i == nativeModeIndex
-            b.setTitleColor(on ? yellow : UIColor.white.withAlphaComponent(0.65), for: .normal)
-            b.titleLabel?.font = UIFont.systemFont(ofSize: on ? 16 : 15, weight: on ? .bold : .medium)
+        // 顶部模式胶囊文案（炅图：灵图人像构图 / 风景构图 / 通用构图）
+        switch composeMode {
+        case 0:
+            modeTitle.text = "灵图人像构图"
+            if aiActive { guideTextLabel.text = "识别人物，引导距离与姿势" }
+        case 1:
+            modeTitle.text = "灵图风景构图"
+            if aiActive { guideTextLabel.text = "长焦选主体，引导取景" }
+        default:
+            modeTitle.text = "灵图通用构图"
+            if aiActive { guideTextLabel.text = "任意场景适用" }
         }
+        if !aiActive { guideTextLabel.text = "AI 构图已关闭" }
+        modeTitle.textColor = yellow
+
+        // 构图模式 → 场景模式（底层检测依赖）
+        switch composeMode {
+        case 0: sceneMode = .portrait; nativeModeIndex = 4
+        case 1: sceneMode = .scene;    nativeModeIndex = 5
+        default: sceneMode = .object;  nativeModeIndex = 3
+        }
+
         // 变焦高亮
         for (i, b) in zoomButtons.enumerated() {
             b.setTitleColor(i == zoomIndex ? yellow : UIColor.white.withAlphaComponent(0.7), for: .normal)
+            b.backgroundColor = i == zoomIndex ? UIColor.white.withAlphaComponent(0.16) : UIColor.clear
+            b.layer.cornerRadius = 12
         }
-        // AI 状态
+
+        // AI 状态：overlay 开关 + 按钮高亮
         overlayView.aiOn = aiActive
+        aiComposeBtn.setTitleColor(aiActive ? yellow : UIColor.white.withAlphaComponent(0.6), for: .normal)
+        aiComposeBtn.tintColor = aiActive ? yellow : UIColor.white.withAlphaComponent(0.6)
         aiBadge.text = aiActive ? "✦ AI构图" : "AI 已关"
-        aiBadge.backgroundColor = aiActive ? yellow : UIColor.gray
-        aiToggleBtn.alpha = extraToolsVisible ? (aiActive ? 1 : 0.5) : 0
-        gridBtn.alpha = extraToolsVisible ? (overlayView.showGrid ? 1 : 0.5) : 0
-        levelBtn.alpha = extraToolsVisible ? 1 : 0
-        goldenBtn.alpha = extraToolsVisible ? (overlayView.showGolden ? 1 : 0.5) : 0
-        levelRingBtn.alpha = extraToolsVisible ? (overlayView.showLevelRing ? 1 : 0.5) : 0
-        poseBtn.alpha = extraToolsVisible ? 1 : 0
-        // 定时器图标
-        if #available(iOS 13.0, *) {
-            timerBtn.setImage(UIImage(systemName: timerSeconds == 0 ? "timer" : "timer.circle.fill"), for: .normal)
+
+        // 比例按钮
+        ratioBtn.setTitle(ratioLabels[ratioIndex], for: .normal)
+
+        // 底部相机 tab 常亮，其余灰
+        cameraTabBtn.tintColor = yellow
+        cameraTabBtn.setTitleColor(yellow, for: .normal)
+        for b in [squareBtn, checkinBtn, mineBtn] {
+            b.tintColor = UIColor.white.withAlphaComponent(0.6)
+            b.setTitleColor(UIColor.white.withAlphaComponent(0.6), for: .normal)
         }
-        // RAW / Live 选中高亮（开=黄底黑字，关=黑底白字）
-        rawBtn.backgroundColor = rawOn ? yellow : UIColor.black.withAlphaComponent(0.35)
-        rawBtn.tintColor = rawOn ? .black : .white
-        liveBtn.backgroundColor = liveOn ? yellow : UIColor.black.withAlphaComponent(0.35)
-        liveBtn.tintColor = liveOn ? .black : .white
-        if #available(iOS 13.0, *) {
-            liveBtn.setImage(UIImage(systemName: liveOn ? "circle.circle.fill" : "circle.circle"), for: .normal)
-        }
-        // AI 模式跟随原生模式：人像→portrait 全景→scene 其它→object
-        switch nativeModeIndex {
-        case 4: sceneMode = .portrait
-        case 5: sceneMode = .scene
-        default: sceneMode = .object
-        }
-        // 录制状态：快门变红圆角方块、AI 标变红
-        if nativeModeIndex == 2 {
-            shutterButton.backgroundColor = isRecording ? UIColor(red: 1.0, green: 0.25, blue: 0.25, alpha: 1) : .white
-            shutterButton.layer.cornerRadius = isRecording ? 10 : (shutterButton.bounds.width / 2)
-            aiBadge.text = isRecording ? "● REC" : "视频模式"
-            aiBadge.backgroundColor = isRecording ? UIColor(red: 1.0, green: 0.25, blue: 0.25, alpha: 1) : yellow
-        } else {
-            shutterButton.backgroundColor = .white
-            shutterButton.layer.cornerRadius = shutterButton.bounds.width / 2
-        }
+
+        // 快门外观
+        shutterButton.backgroundColor = .white
+        shutterButton.layer.cornerRadius = shutterButton.bounds.width / 2
         overlayView.setNeedsDisplay()
     }
 
@@ -1789,12 +2015,11 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         let ac = UIAlertController(title: "曝光补偿", message: "点选亮度档位", preferredStyle: .actionSheet)
         for ev in ["-1.0", "-0.5", "0.0", "+0.5", "+1.0"] {
             ac.addAction(UIAlertAction(title: ev, style: .default) { [weak self] _ in
-                self?.exposureLabel.text = ev
                 self?.applyExposure(Float(ev) ?? 0)
             })
         }
         ac.addAction(UIAlertAction(title: "取消", style: .cancel))
-        ac.popoverPresentationController?.sourceView = exposureLabel
+        ac.popoverPresentationController?.sourceView = self.view
         present(ac, animated: true)
     }
     private func applyExposure(_ ev: Float) {
@@ -1809,9 +2034,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         } catch { }
     }
     @objc private func toggleExtraTools() {
-        extraToolsVisible = !extraToolsVisible
-        refreshAll()
-        showHint(extraToolsVisible ? "更多：网格 / AI / 水平仪 / 黄金分割 / 水平环 / 姿势" : "工具已收起")
+        showHint("更多设置：点右上角齿轮")
     }
     @objc private func toggleGrid() {
         overlayView.showGrid = !overlayView.showGrid
@@ -1837,17 +2060,82 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         toggleLevel()
     }
     @objc private func openPoseLibrary() {
-        let poser = UIHostingController(rootView: PoseLibraryView(onClose: { [weak self] in
+        // 炅图样式：底部弹出的「推荐姿势」卡片
+        let sheet = UIHostingController(rootView: PoseSheetView(mode: sceneMode, onClose: { [weak self] in
             self?.dismiss(animated: true)
         }))
-        poser.modalPresentationStyle = .fullScreen
-        present(poser, animated: true)
+        sheet.modalPresentationStyle = .overFullScreen
+        sheet.view.backgroundColor = UIColor.black.withAlphaComponent(0.5)
+        present(sheet, animated: true)
     }
     @objc private func toggleAI() {
         aiActive = !aiActive
         if !aiActive { overlayView.result = GuideResult() }
         refreshAll()
         showHint(aiActive ? "AI 构图已开" : "AI 构图已关")
+    }
+
+    // ===== 炅图新增交互 =====
+    @objc private func tapModeCapsule() {
+        let ac = UIAlertController(title: "选择构图模式", message: nil, preferredStyle: .actionSheet)
+        let opts = [(0, "人像构图", "灵图摄影师 Lumi · 识别人物，引导距离与姿势"),
+                    (1, "风景构图", "风景摄影师 Vista · 长焦选主体，引导取景"),
+                    (2, "通用构图", "任意场景适用")]
+        for (tag, title, sub) in opts {
+            ac.addAction(UIAlertAction(title: title + " — " + sub, style: .default) { [weak self] _ in
+                self?.selectComposeMode(tag)
+            })
+        }
+        ac.addAction(UIAlertAction(title: "取消", style: .cancel))
+        ac.popoverPresentationController?.sourceView = modeCapsule
+        present(ac, animated: true)
+    }
+    private func selectComposeMode(_ m: Int) {
+        composeMode = m
+        smoothInit = false
+        overlayView.result = GuideResult()
+        overlayView.horizonY = nil
+        guideTextLabel.text = m == 0 ? "识别人物，引导距离与姿势" : (m == 1 ? "长焦选主体，引导取景" : "任意场景适用")
+        refreshAll()
+        showHint(["已切到「人像构图」", "已切到「风景构图」", "已切到「通用构图」"][m])
+    }
+    @objc private func openSettings() {
+        let ac = UIAlertController(title: "拍摄设置", message: nil, preferredStyle: .actionSheet)
+        ac.addAction(UIAlertAction(title: overlayView.showGrid ? "✓ 九宫格" : "九宫格", style: .default) { [weak self] _ in self?.toggleGrid() })
+        ac.addAction(UIAlertAction(title: overlayView.showGolden ? "✓ 黄金分割线" : "黄金分割线", style: .default) { [weak self] _ in self?.toggleGolden() })
+        ac.addAction(UIAlertAction(title: overlayView.showLevelRing ? "✓ 水平环" : "水平环", style: .default) { [weak self] _ in self?.toggleLevel() })
+        ac.addAction(UIAlertAction(title: timerSeconds == 0 ? "定时拍摄" : "定时 \(timerSeconds) 秒（点关闭）", style: .default) { [weak self] _ in self?.toggleTimer() })
+        ac.addAction(UIAlertAction(title: "曝光补偿", style: .default) { [weak self] _ in self?.adjustExposure() })
+        ac.addAction(UIAlertAction(title: "取消", style: .cancel))
+        ac.popoverPresentationController?.sourceView = settingsBtn
+        present(ac, animated: true)
+    }
+    @objc private func selectSubject() {
+        showHint(aiActive ? "已开启主体识别，把主体放进取景区" : "请先打开 AI 构图")
+    }
+    @objc private func openFilterPanel() {
+        let panel = UIHostingController(rootView: FilterPanelView(onClose: { [weak self] in
+            self?.dismiss(animated: true)
+        }))
+        panel.modalPresentationStyle = .overFullScreen
+        panel.view.backgroundColor = UIColor.black.withAlphaComponent(0.5)
+        present(panel, animated: true)
+    }
+    @objc private func changeRatio() {
+        ratioIndex = (ratioIndex + 1) % ratioLabels.count
+        refreshAll()
+        showHint("出片比例：\(ratioLabels[ratioIndex])")
+    }
+    @objc private func tapAICompose() {
+        toggleAI()
+    }
+    @objc private func tapBottomTab(_ sender: UIButton) {
+        switch sender.tag {
+        case 0: showHint("广场社区即将上线")
+        case 2: showHint("签到功能即将上线")
+        case 3: showHint("我的 · 设置与会员在完整版提供")
+        default: break
+        }
     }
     @objc private func tapZoom(_ sender: UIButton) {
         zoomIndex = sender.tag
@@ -2211,8 +2499,8 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     /// 更新取景区顶部的持续引导文字
     private func updateGuideText(_ text: String, ready: Bool) {
         guideTextLabel.text = text
-        guideTextLabel.textColor = ready ? yellow : .white
-        guideTextLabel.backgroundColor = ready ? UIColor.black.withAlphaComponent(0.75) : UIColor.black.withAlphaComponent(0.5)
+        guideTextLabel.textColor = ready ? yellow : UIColor.white.withAlphaComponent(0.85)
+        guideTextLabel.backgroundColor = UIColor.clear
     }
     private func detectPhoto(_ sb: CMSampleBuffer) {
         let request = VNGenerateObjectnessBasedSaliencyImageRequest()
