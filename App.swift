@@ -652,9 +652,9 @@ enum FilmFilter: Int, CaseIterable, Identifiable {
         case .film:   return FilterParams(saturation: 0.88, contrast: 1.12, vibrance: 0.12, temperature: 0.35, sepia: 0.12, gamma: 0.92, shadow: 0.18)
         case .retro:  return FilterParams(saturation: 0.82, contrast: 1.05, temperature: 0.30, sepia: 0.28, gamma: 1.06, shadow: 0.22)
         case .mono:   return FilterParams(saturation: 0, contrast: 1.18, mono: 1, sharpen: 0.30)
-        case .cool:   return FilterParams(saturation: 0.95, contrast: 1.08, temperature: -0.70, vibrance: 0.10, shadow: 0.08)
-        case .japan:  return FilterParams(saturation: 0.90, contrast: 0.92, brightness: 0.03, vibrance: 0.10, temperature: 0.20, shadow: 0.35, highlight: 0.85)
-        case .sunset: return FilterParams(saturation: 1.12, contrast: 1.06, temperature: 0.85, sepia: 0.15, vibrance: 0.25)
+        case .cool:   return FilterParams(saturation: 0.95, contrast: 1.08, vibrance: 0.10, temperature: -0.70, shadow: 0.08)
+        case .japan:  return FilterParams(saturation: 0.90, contrast: 0.92, brightness: 0.03, vibrance: 0.10, temperature: 0.20, highlight: 0.85, shadow: 0.35)
+        case .sunset: return FilterParams(saturation: 1.12, contrast: 1.06, vibrance: 0.25, temperature: 0.85, sepia: 0.15)
         case .vivid:  return FilterParams(saturation: 1.30, contrast: 1.12, vibrance: 0.45, sharpen: 0.30)
         }
     }
@@ -1226,9 +1226,9 @@ struct AnalysisView: View {
                     Button(action: onEdit) {
                         HStack(spacing: 6) {
                             Image(systemName: "sparkles")
-                            Text("滤镜 · AI修图 · 水印 · 姿势")
+                            Text("滤镜 · AI修图 · 水印 · 姿势").fontWeight(.semibold)
                         }
-                        .font(.subheadline).fontWeight(.semibold).foregroundColor(.white)
+                        .font(.subheadline).foregroundColor(.white)
                         .frame(maxWidth: .infinity).padding(.vertical, 12)
                         .background(Color(red: 0.20, green: 0.20, blue: 0.24)).cornerRadius(20)
                     }
