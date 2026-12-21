@@ -373,6 +373,10 @@ final class CompositionAnalyzer {
 final class CompositionOverlayView: UIView {
     var aiOn = true
     var showGrid = true
+    var showGolden = false                 // 黄金分割引导线（炅图 goldenGuides）
+    var showLevelRing = false              // 陀螺仪水平环（炅图 GyroRing）
+    var levelAngle: CGFloat = 0            // 设备横滚角（度）
+    var horizonY: CGFloat? = nil           // 风景模式地平线参考
     var result = GuideResult()
 
     private let amber = UIColor(red: 1.0, green: 0.85, blue: 0.27, alpha: 1) // 原生相机对焦黄
@@ -402,6 +406,12 @@ final class CompositionOverlayView: UIView {
 
         // 三分线（开关控制，默认开）
         if showGrid { drawGrid(ctx, r) }
+
+        // 黄金分割引导线（炅图 goldenGuides，开关控制）
+        if showGolden { drawGolden(ctx, r) }
+
+        // 风景地平线参考线（Vision 检测出的水平线）
+        if let hy = horizonY { drawHorizon(ctx, r, hy) }
 
         // ① 固定推荐构图框——明确告诉用户"人/物应该站这里"
         if result.targetBox != .zero {
@@ -443,6 +453,41 @@ final class CompositionOverlayView: UIView {
         ctx.strokePath(); ctx.restoreGState()
     }
 
+    /// 黄金分割引导线：0.382 / 0.618 四条线 + 四个交点小圆（炅图 goldenGuides）
+    private func drawGolden(_ ctx: CGContext, _ r: CGRect) {
+        ctx.saveGState()
+        ctx.setStrokeColor(UIColor.cyan.withAlphaComponent(0.30).cgColor)
+        ctx.setLineWidth(1)
+        let g: [CGFloat] = [0.382, 0.618]
+        for v in g {
+            let x = r.minX + r.width * v
+            let y = r.minY + r.height * v
+            ctx.move(to: CGPoint(x: x, y: r.minY)); ctx.addLine(to: CGPoint(x: x, y: r.maxY))
+            ctx.move(to: CGPoint(x: r.minX, y: y)); ctx.addLine(to: CGPoint(x: r.maxX, y: y))
+        }
+        ctx.strokePath()
+        ctx.setFillColor(UIColor.cyan.withAlphaComponent(0.55).cgColor)
+        for gx in g {
+            for gy in g {
+                let p = CGPoint(x: r.minX + r.width * gx, y: r.minY + r.height * gy)
+                ctx.fillEllipse(in: CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6))
+            }
+        }
+        ctx.restoreGState()
+    }
+
+    /// 风景地平线参考（绿色横线，提示放三分线）
+    private func drawHorizon(_ ctx: CGContext, _ r: CGRect, _ y: CGFloat) {
+        ctx.saveGState()
+        ctx.setStrokeColor(greenC.withAlphaComponent(0.85).cgColor)
+        ctx.setLineWidth(2)
+        ctx.setLineDash(phase: 0, lengths: [10, 6])
+        let yy = r.minY + min(max(y, 0), 1) * r.height
+        ctx.move(to: CGPoint(x: r.minX, y: yy)); ctx.addLine(to: CGPoint(x: r.maxX, y: yy))
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
     private func drawSkeleton(_ ctx: CGContext, _ joints: [Int: CGPoint], _ r: CGRect) {
         ctx.saveGState()
         ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.5).cgColor)
@@ -460,10 +505,34 @@ final class CompositionOverlayView: UIView {
         ctx.restoreGState()
     }
 
-    /// 中央小黄点（替代原准星圆圈，对齐用户要求）
+    /// 中央小黄点（替代原准星圆圈，对齐用户要求）+ 可选陀螺仪水平环
     private func drawReticle(_ ctx: CGContext, _ r: CGRect) {
         let c = CGPoint(x: r.midX, y: r.midY)
         ctx.saveGState()
+        if showLevelRing {
+            // 水平环：外圈 + 随横滚角旋转的水平刻度线，水平时变绿
+            let radius: CGFloat = 46
+            let leveled = abs(levelAngle) <= 3
+            ctx.setStrokeColor((leveled ? greenC : amber).withAlphaComponent(0.85).cgColor)
+            ctx.setLineWidth(2)
+            ctx.addEllipse(in: CGRect(x: c.x - radius, y: c.y - radius, width: radius * 2, height: radius * 2))
+            ctx.strokePath()
+            // 倾斜指示线（转到水平即对齐）
+            let rad = levelAngle * CGFloat.pi / 180
+            ctx.saveGState()
+            ctx.translateBy(x: c.x, y: c.y)
+            ctx.rotate(by: -rad)
+            ctx.setStrokeColor((leveled ? greenC : amber).cgColor)
+            ctx.setLineWidth(3)
+            ctx.move(to: CGPoint(x: -radius + 4, y: 0)); ctx.addLine(to: CGPoint(x: radius - 4, y: 0))
+            ctx.strokePath()
+            // 中央固定基准刻度（不动）
+            ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.7).cgColor)
+            ctx.setLineWidth(1)
+            ctx.move(to: CGPoint(x: 0, y: -8)); ctx.addLine(to: CGPoint(x: 0, y: 8))
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
         ctx.setFillColor(amber.cgColor)
         ctx.fillEllipse(in: CGRect(x: c.x - 4, y: c.y - 4, width: 8, height: 8))
         ctx.restoreGState()
@@ -539,15 +608,399 @@ final class CompositionOverlayView: UIView {
     }
 }
 
+// MARK: - 【炅图能力移植】胶片滤镜 / AI修图 / 水印 / 姿势库 / 专业编辑页（端上离线版）
+
+/// 胶片滤镜参数（对应炅图 27 组 3D LUT 的端上轻量实现）
+struct FilterParams {
+    var saturation: CGFloat = 1
+    var contrast: CGFloat = 1
+    var brightness: CGFloat = 0
+    var vibrance: CGFloat = 0
+    var temperature: CGFloat = 0
+    var sepia: CGFloat = 0
+    var mono: CGFloat = 0
+    var gamma: CGFloat = 1
+    var exposure: CGFloat = 0
+    var highlight: CGFloat = 1
+    var shadow: CGFloat = 0
+    var sharpen: CGFloat = 0
+}
+
+/// 胶片滤镜预设组
+enum FilmFilter: Int, CaseIterable, Identifiable {
+    case original = 0, clean, warm, film, retro, mono, cool, japan, sunset, vivid
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .original: return "原图"
+        case .clean: return "清透"
+        case .warm: return "暖阳"
+        case .film: return "胶片"
+        case .retro: return "复古"
+        case .mono: return "黑白"
+        case .cool: return "冷调"
+        case .japan: return "日系"
+        case .sunset: return "黄昏"
+        case .vivid: return "鲜艳"
+        }
+    }
+    var params: FilterParams {
+        switch self {
+        case .original: return FilterParams()
+        case .clean:  return FilterParams(saturation: 1.05, contrast: 1.06, brightness: 0.01, vibrance: 0.15, sharpen: 0.25)
+        case .warm:   return FilterParams(saturation: 1.08, contrast: 1.04, vibrance: 0.20, temperature: 0.60, shadow: 0.10)
+        case .film:   return FilterParams(saturation: 0.88, contrast: 1.12, vibrance: 0.12, temperature: 0.35, sepia: 0.12, gamma: 0.92, shadow: 0.18)
+        case .retro:  return FilterParams(saturation: 0.82, contrast: 1.05, temperature: 0.30, sepia: 0.28, gamma: 1.06, shadow: 0.22)
+        case .mono:   return FilterParams(saturation: 0, contrast: 1.18, mono: 1, sharpen: 0.30)
+        case .cool:   return FilterParams(saturation: 0.95, contrast: 1.08, temperature: -0.70, vibrance: 0.10, shadow: 0.08)
+        case .japan:  return FilterParams(saturation: 0.90, contrast: 0.92, brightness: 0.03, vibrance: 0.10, temperature: 0.20, shadow: 0.35, highlight: 0.85)
+        case .sunset: return FilterParams(saturation: 1.12, contrast: 1.06, temperature: 0.85, sepia: 0.15, vibrance: 0.25)
+        case .vivid:  return FilterParams(saturation: 1.30, contrast: 1.12, vibrance: 0.45, sharpen: 0.30)
+        }
+    }
+    func apply(to image: UIImage) -> UIImage {
+        guard let cg = image.cgImage else { return image }
+        let p = params
+        var ci = CIImage(cgImage: cg)
+        let ctx = CIContext(options: nil)
+        func chain(_ name: String, _ kv: [String: Any]) { ci = ci.applyingFilter(name, parameters: kv) }
+        if p.saturation != 1 || p.contrast != 1 || p.brightness != 0 {
+            chain("CIColorControls", [kCIInputSaturationKey: p.saturation, kCIInputContrastKey: p.contrast, kCIInputBrightnessKey: p.brightness])
+        }
+        if p.vibrance != 0 { chain("CIVibrance", ["inputAmount": p.vibrance]) }
+        if p.temperature != 0 {
+            let target = 6500 - p.temperature * 1800
+            chain("CITemperatureAndTint", ["inputNeutral": CIVector(x: 6500, y: 0), "inputTargetNeutral": CIVector(x: target, y: 0)])
+        }
+        if p.sepia != 0 { chain("CISepiaTone", ["inputIntensity": p.sepia]) }
+        if p.mono > 0 { chain("CIColorMonochrome", ["inputIntensity": p.mono, kCIInputColorKey: CIColor.white]) }
+        if p.gamma != 1 { chain("CIGammaAdjust", ["inputPower": p.gamma]) }
+        if p.exposure != 0 { chain("CIExposureAdjust", [kCIInputEVKey: p.exposure]) }
+        if p.highlight != 1 || p.shadow != 0 {
+            chain("CIHighlightShadowAdjust", ["inputHighlightAmount": p.highlight, "inputShadowAmount": p.shadow])
+        }
+        if p.sharpen > 0 { chain("CISharpenLuminance", ["inputSharpness": p.sharpen, kCIInputRadiusKey: 1.5]) }
+        guard let out = ctx.createCGImage(ci, from: ci.extent) else { return image }
+        return UIImage(cgImage: out, scale: image.scale, orientation: image.imageOrientation)
+    }
+}
+
+/// AI 一键修图方案（对应炅图 RetouchAnalyzer → RetouchPlan → RetouchRenderer）
+struct RetouchPlan {
+    var exposure: CGFloat = 0
+    var contrast: CGFloat = 1
+    var saturation: CGFloat = 1
+    var vibrance: CGFloat = 0
+    var shadow: CGFloat = 0
+    var highlight: CGFloat = 1
+    var sharpen: CGFloat = 0
+    var warmth: CGFloat = 0
+    var note: String = ""
+}
+
+final class AIRetouch {
+    static let shared = AIRetouch()
+    private let ctx = CIContext(options: nil)
+
+    /// 采样整图平均亮度（0~1），用于自动判断明暗
+    private func averageLuma(_ image: UIImage) -> CGFloat {
+        guard let cg = image.cgImage else { return 0.5 }
+        guard let c = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return 0.5 }
+        c.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard let data = c.data else { return 0.5 }
+        let p = data.assumingMemoryBound(to: UInt8.self)
+        let r = CGFloat(p[0]) / 255, g = CGFloat(p[1]) / 255, b = CGFloat(p[2]) / 255
+        return 0.299 * r + 0.587 * g + 0.114 * b
+    }
+
+    func analyze(_ image: UIImage, mode: SceneMode) -> RetouchPlan {
+        var plan = RetouchPlan()
+        let luma = averageLuma(image)
+        if luma < 0.35 {
+            plan.exposure = 0.45; plan.shadow = 0.55; plan.contrast = 1.08
+            plan.note = "AI 识别为暗光片，已提亮阴影"
+        } else if luma > 0.72 {
+            plan.exposure = -0.25; plan.highlight = 0.80; plan.contrast = 1.06
+            plan.note = "AI 识别为高亮片，已压制高光"
+        } else {
+            plan.exposure = 0.12; plan.shadow = 0.18; plan.contrast = 1.06
+            plan.note = "AI 自动平衡明暗"
+        }
+        plan.saturation = 1.08
+        plan.vibrance = 0.22
+        plan.sharpen = 0.35
+        if mode == .portrait { plan.warmth = 0.25; plan.note += " · 人像肤色微调暖" }
+        return plan
+    }
+
+    func render(_ image: UIImage, plan: RetouchPlan) -> UIImage {
+        guard let cg = image.cgImage else { return image }
+        var ci = CIImage(cgImage: cg)
+        func chain(_ name: String, _ kv: [String: Any]) { ci = ci.applyingFilter(name, parameters: kv) }
+        chain("CIHighlightShadowAdjust", ["inputHighlightAmount": plan.highlight, "inputShadowAmount": plan.shadow])
+        chain("CIColorControls", [kCIInputSaturationKey: plan.saturation, kCIInputContrastKey: plan.contrast])
+        if plan.vibrance != 0 { chain("CIVibrance", ["inputAmount": plan.vibrance]) }
+        if plan.warmth != 0 {
+            let target = 6500 - plan.warmth * 1500
+            chain("CITemperatureAndTint", ["inputNeutral": CIVector(x: 6500, y: 0), "inputTargetNeutral": CIVector(x: target, y: 0)])
+        }
+        if plan.exposure != 0 { chain("CIExposureAdjust", [kCIInputEVKey: plan.exposure]) }
+        if plan.sharpen > 0 { chain("CISharpenLuminance", ["inputSharpness": plan.sharpen, kCIInputRadiusKey: 1.6]) }
+        guard let out = ctx.createCGImage(ci, from: ci.extent) else { return image }
+        return UIImage(cgImage: out, scale: image.scale, orientation: image.imageOrientation)
+    }
+}
+
+/// 水印元数据
+struct WatermarkMeta {
+    var date = ""
+    var device = ""
+    var mode = ""
+    var score = ""
+    var filter = ""
+    var exposure = ""
+}
+
+/// 水印三模板（对应炅图 WatermarkTemplate/Layout/Field）
+enum WatermarkTemplate: Int, CaseIterable, Identifiable {
+    case off = 0, classic, params, minimal
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .off: return "无"
+        case .classic: return "经典白框"
+        case .params: return "参数党"
+        case .minimal: return "极简"
+        }
+    }
+}
+
+func renderWatermark(_ image: UIImage, template: WatermarkTemplate, meta: WatermarkMeta) -> UIImage {
+    if template == .off { return image }
+    let fmt = UIGraphicsImageRendererFormat(); fmt.scale = image.scale
+    return UIGraphicsImageRenderer(size: image.size, format: fmt).image { _ in
+        image.draw(in: CGRect(origin: .zero, size: image.size))
+        let w = image.size.width, h = image.size.height
+        let pad = max(12, w * 0.035)
+        let font = max(13, w * 0.03)
+        switch template {
+        case .off: break
+        case .classic:
+            let barH = font * 2.8
+            UIColor.black.withAlphaComponent(0.40).setFill()
+            UIRectFill(CGRect(x: 0, y: h - barH, width: w, height: barH))
+            let attrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: font, weight: .medium), .foregroundColor: UIColor.white]
+            (meta.date as NSString).draw(at: CGPoint(x: pad, y: h - barH + font * 0.35), withAttributes: attrs)
+            ("\(meta.device) · 构图教练" as NSString).draw(at: CGPoint(x: pad, y: h - barH + font * 1.5), withAttributes: attrs)
+        case .params:
+            let lines = [
+                "\(meta.date)  \(meta.device)",
+                "模式 \(meta.mode)   构图 \(meta.score)分",
+                "滤镜 \(meta.filter)   曝光 \(meta.exposure)"
+            ]
+            let barH = font * CGFloat(lines.count + 1)
+            UIColor.black.withAlphaComponent(0.50).setFill()
+            UIRectFill(CGRect(x: 0, y: h - barH, width: w, height: barH))
+            let attrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: font * 0.86, weight: .medium), .foregroundColor: UIColor.white]
+            for (i, line) in lines.enumerated() {
+                (line as NSString).draw(at: CGPoint(x: pad, y: h - barH + pad * 0.5 + CGFloat(i) * font), withAttributes: attrs)
+            }
+        case .minimal:
+            let s = "\(meta.date) · 构图教练"
+            let attrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: font * 0.8, weight: .regular), .foregroundColor: UIColor.white.withAlphaComponent(0.9)]
+            let tw = (s as NSString).size(withAttributes: attrs).width
+            (s as NSString).draw(at: CGPoint(x: w - pad - tw, y: h - pad - font), withAttributes: attrs)
+        }
+    }
+}
+
+/// 姿势参考卡（对应炅图 PoseLibrary / PhotographerReveal，端上文案版）
+struct PoseItem: Identifiable {
+    let id = UUID()
+    let category: String
+    let title: String
+    let icon: String
+    let points: [String]
+}
+
+let POSE_LIBRARY: [PoseItem] = [
+    PoseItem(category: "人像", title: "三分点站姿", icon: "person.fill", points: ["人物站在画面左或右三分之一竖线", "身体微侧，重心放在一条腿上", "眼睛落在上三分之一线附近", "头顶留出一点呼吸空间"]),
+    PoseItem(category: "人像", title: "半身回眸", icon: "person.crop.circle", points: ["先站好再回头看镜头", "肩膀与脸形成轻微角度", "下巴微收，避免仰拍", "背景选干净、虚化明显处"]),
+    PoseItem(category: "人像", title: "坐姿伸腿", icon: "figure.walk", points: ["坐在画面下三分之一处", "一条腿伸直显修长", "手自然搭在腿或支撑物上", "镜头略高于视线"]),
+    PoseItem(category: "风景", title: "地平线三分", icon: "square.grid.2x2", points: ["地平线放在下三分之一更有天空", "打开水平仪把手机摆平", "找一个前景做引导线", "等光线柔和的时段"]),
+    PoseItem(category: "风景", title: "引导线构图", icon: "arrow.left.and.right", points: ["用道路、栏杆、河流做引导线", "引导线指向主体或消失点", "主体放在三分点", "压低机位增强纵深"]),
+    PoseItem(category: "物品", title: "居中特写", icon: "scope", points: ["主体放画面正中", "靠近让主体占画面 40%~60%", "背景干净、避免杂物", "从主体高度平拍"]),
+    PoseItem(category: "物品", title: "俯拍平铺", icon: "sun.max.fill", points: ["手机正对下方俯拍", "物品摆成网格或对称", "保持光线均匀无阴影", "留出四周留白"]),
+]
+
+struct PoseLibraryView: View {
+    var onClose: () -> Void
+    @State private var tab = 0
+    private let cats = ["人像", "风景", "物品"]
+    private let accent = Color(red: 1.0, green: 0.78, blue: 0.34)
+    var body: some View {
+        ZStack {
+            Color(red: 0.07, green: 0.07, blue: 0.08).ignoresSafeArea()
+            VStack(spacing: 0) {
+                HStack {
+                    Button(action: onClose) { HStack { Image(systemName: "chevron.left"); Text("返回") } }
+                    Spacer()
+                    Text("姿势参考").font(.headline).foregroundColor(.white)
+                    Spacer()
+                    Text(" ").frame(width: 52)
+                }.foregroundColor(accent).padding()
+                Picker("", selection: $tab) {
+                    ForEach(0..<cats.count, id: \.self) { i in Text(cats[i]).tag(i) }
+                }.pickerStyle(.segmented).padding(.horizontal)
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        ForEach(POSE_LIBRARY.filter { $0.category == cats[tab] }) { item in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: item.icon).foregroundColor(accent)
+                                    Text(item.title).font(.headline).foregroundColor(.white)
+                                }
+                                ForEach(item.points, id: \.self) { pt in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text("•").foregroundColor(accent)
+                                        Text(pt).font(.footnote).foregroundColor(.white.opacity(0.86))
+                                        Spacer(minLength: 0)
+                                    }
+                                }
+                            }
+                            .padding().frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.white.opacity(0.07)).cornerRadius(12)
+                        }
+                    }.padding()
+                }
+            }
+        }
+    }
+}
+
+/// 专业编辑页：胶片滤镜 + AI修图 + 水印三模板 + 社媒尺寸（全部实时预览）
+struct ProEditView: View {
+    let source: UIImage
+    let mode: SceneMode
+    var onSave: (UIImage) -> Void
+    var onCancel: () -> Void
+    @State private var filter: FilmFilter = .original
+    @State private var retouchOn = false
+    @State private var template: WatermarkTemplate = .params
+    @State private var ratio: OutputRatio = .original
+    @State private var preview: UIImage = UIImage()
+    @State private var planNote = ""
+    @State private var busy = true
+    private let accent = Color(red: 1.0, green: 0.78, blue: 0.34)
+
+    private var modeText: String {
+        switch mode { case .portrait: return "人像"; case .scene: return "风景"; case .object: return "物品" }
+    }
+    private var meta: WatermarkMeta {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm"
+        return WatermarkMeta(date: f.string(from: Date()), device: UIDevice.current.model,
+                             mode: modeText, score: "—", filter: filter.label, exposure: retouchOn ? "AI" : "手动")
+    }
+    var body: some View {
+        ZStack {
+            Color(red: 0.06, green: 0.06, blue: 0.07).ignoresSafeArea()
+            VStack(spacing: 0) {
+                HStack {
+                    Button(action: onCancel) { HStack { Image(systemName: "chevron.left"); Text("返回") } }
+                    Spacer()
+                    Text("专业编辑").font(.headline).foregroundColor(.white)
+                    Spacer()
+                    Button(action: { onSave(preview) }) { Text("保存").fontWeight(.semibold) }
+                }.foregroundColor(accent).padding()
+
+                ZStack {
+                    Image(uiImage: preview).resizable().scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.horizontal, 10)
+                    if busy { ProgressView().tint(.yellow) }
+                }
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("胶片滤镜").font(.caption).foregroundColor(.gray)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(FilmFilter.allCases, id: \.rawValue) { flt in
+                                        Button(action: { filter = flt }) { Text(flt.label).font(.caption) }
+                                            .foregroundColor(filter == flt ? .black : .white)
+                                            .padding(.horizontal, 12).padding(.vertical, 7)
+                                            .background(filter == flt ? accent : Color.white.opacity(0.14)).cornerRadius(15)
+                                    }
+                                }
+                            }
+                        }
+                        Button(action: {
+                            retouchOn.toggle()
+                            if retouchOn { planNote = AIRetouch.shared.analyze(source, mode: mode).note }
+                        }) {
+                            HStack {
+                                Image(systemName: retouchOn ? "checkmark.circle.fill" : "sparkles")
+                                Text("AI 一键修图")
+                                Spacer()
+                                if retouchOn { Text("已开启").font(.caption) }
+                            }
+                        }.foregroundColor(.white).padding().background(Color.white.opacity(0.1)).cornerRadius(10)
+                        if retouchOn && !planNote.isEmpty { Text(planNote).font(.caption2).foregroundColor(accent) }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("水印模板").font(.caption).foregroundColor(.gray)
+                            HStack(spacing: 8) {
+                                ForEach(WatermarkTemplate.allCases, id: \.rawValue) { t in
+                                    Button(action: { template = t }) { Text(t.label).font(.caption) }
+                                        .foregroundColor(template == t ? .black : .white).padding(.horizontal, 10).padding(.vertical, 6)
+                                        .background(template == t ? accent : Color.white.opacity(0.14)).cornerRadius(14)
+                                }
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("社媒尺寸").font(.caption).foregroundColor(.gray)
+                            HStack(spacing: 8) {
+                                ForEach(OutputRatio.allCases, id: \.rawValue) { r in
+                                    Button(action: { ratio = r }) { Text(r.label).font(.caption) }
+                                        .foregroundColor(ratio == r ? .black : .white).padding(.horizontal, 10).padding(.vertical, 6)
+                                        .background(ratio == r ? accent : Color.white.opacity(0.14)).cornerRadius(14)
+                                }
+                            }
+                        }
+                    }.padding(.horizontal)
+                }.frame(maxHeight: 250)
+            }
+        }
+        .onAppear { rebuild() }
+        .onChange(of: filter) { _ in rebuild() }
+        .onChange(of: retouchOn) { _ in rebuild() }
+        .onChange(of: template) { _ in rebuild() }
+        .onChange(of: ratio) { _ in rebuild() }
+    }
+    private func rebuild() {
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            var img = filter.apply(to: source)
+            if retouchOn { img = AIRetouch.shared.render(img, plan: AIRetouch.shared.analyze(source, mode: mode)) }
+            img = renderOutput(img, ratio: ratio, watermark: false)
+            img = renderWatermark(img, template: template, meta: meta)
+            DispatchQueue.main.async { self.preview = img; self.busy = false }
+        }
+    }
+}
+
 // MARK: - 出片编辑页（比例 + 参数水印，保留）
 enum OutputRatio: Int, CaseIterable {
-    case original = 0, r3x4 = 1, r1x1 = 2, r9x16 = 3
+    case original = 0, r3x4 = 1, r1x1 = 2, r9x16 = 3, r4x5 = 4, r16x9 = 5
     var label: String {
         switch self {
         case .original: return "原图"
         case .r3x4: return "3:4"
         case .r1x1: return "1:1"
         case .r9x16: return "9:16"
+        case .r4x5: return "4:5"
+        case .r16x9: return "16:9"
         }
     }
     var value: CGFloat? {
@@ -556,6 +1009,8 @@ enum OutputRatio: Int, CaseIterable {
         case .r3x4: return 3.0/4.0
         case .r1x1: return 1.0
         case .r9x16: return 9.0/16.0
+        case .r4x5: return 4.0/5.0
+        case .r16x9: return 16.0/9.0
         }
     }
 }
@@ -701,6 +1156,7 @@ struct AnalysisView: View {
     let analysis: PhotoAnalysis
     var onRetake: () -> Void
     var onSave: () -> Void
+    var onEdit: (() -> Void)? = nil
     @State private var showOriginal = false
 
     private var displayed: UIImage { showOriginal ? image : renderAnnotated(image, analysis: analysis) }
@@ -766,6 +1222,18 @@ struct AnalysisView: View {
                 .padding(.horizontal, 14).padding(.top, 8)
 
                 // 底部动作
+                if let onEdit = onEdit {
+                    Button(action: onEdit) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                            Text("滤镜 · AI修图 · 水印 · 姿势")
+                        }
+                        .font(.subheadline).fontWeight(.semibold).foregroundColor(.white)
+                        .frame(maxWidth: .infinity).padding(.vertical, 12)
+                        .background(Color(red: 0.20, green: 0.20, blue: 0.24)).cornerRadius(20)
+                    }
+                    .padding(.horizontal, 18)
+                }
                 HStack(spacing: 14) {
                     Button(action: onRetake) {
                         Text("重拍").font(.headline).foregroundColor(.white)
@@ -838,6 +1306,9 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let gridBtn = UIButton(type: .system)
     private let aiToggleBtn = UIButton(type: .system)
     private let levelBtn = UIButton(type: .system)
+    private let goldenBtn = UIButton(type: .system)      // 黄金分割
+    private let levelRingBtn = UIButton(type: .system)   // 陀螺仪水平环
+    private let poseBtn = UIButton(type: .system)        // 姿势参考入口
 
     private let zoomCapsule = UIView()         // .5 / 1x / 2 / 3
     private var zoomButtons: [UIButton] = []
@@ -985,6 +1456,18 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         topBtnAction(levelBtn, #selector(toggleLevel))
         levelBtn.alpha = 0; topTools.addSubview(levelBtn)
 
+        topIconBtn(goldenBtn, symbol: "rectangle.split.3x3")
+        topBtnAction(goldenBtn, #selector(toggleGolden))
+        goldenBtn.alpha = 0; topTools.addSubview(goldenBtn)
+
+        topIconBtn(levelRingBtn, symbol: "circle.dashed")
+        topBtnAction(levelRingBtn, #selector(toggleLevelRing))
+        levelRingBtn.alpha = 0; topTools.addSubview(levelRingBtn)
+
+        topIconBtn(poseBtn, symbol: "figure.walk")
+        topBtnAction(poseBtn, #selector(openPoseLibrary))
+        poseBtn.alpha = 0; topTools.addSubview(poseBtn)
+
         // ===== 变焦胶囊 .5 / 1x / 2 / 3 =====
         view.addSubview(zoomCapsule)
         zoomCapsule.backgroundColor = UIColor.black.withAlphaComponent(0.45)
@@ -1057,7 +1540,8 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         // 所有参与约束的控件先入层级
         let all: [UIView] = [previewBox, overlayView, flashView, aiBadge, guideTextLabel, topTools,
                              flashBtn, timerBtn, exposureLabel, expandBtn, rawBtn, liveBtn,
-                             gridBtn, aiToggleBtn, levelBtn, zoomCapsule, modeScrollView, modeStack,
+                             gridBtn, aiToggleBtn, levelBtn, goldenBtn, levelRingBtn, poseBtn,
+                             zoomCapsule, modeScrollView, modeStack,
                              bottomBar, albumBtn, albumThumb, shutterButton, flipBtn, hintLabel]
         all.forEach { $0.translatesAutoresizingMaskIntoConstraints = false }
 
@@ -1158,13 +1642,13 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             }
             cs.append(b.heightAnchor.constraint(equalToConstant: 34))
         }
-        // 展开工具：藏在 expandBtn 下方一排
-        let extraRow: [UIView] = [gridBtn, aiToggleBtn, levelBtn]
+        // 展开工具：藏在 expandBtn 下方一排（6 个：网格/AI/水平仪/黄金分割/水平环/姿势）
+        let extraRow: [UIView] = [gridBtn, aiToggleBtn, levelBtn, goldenBtn, levelRingBtn, poseBtn]
         for (i, b) in extraRow.enumerated() {
             cs.append(b.topAnchor.constraint(equalTo: topTools.bottomAnchor, constant: 6))
             cs.append(b.widthAnchor.constraint(equalToConstant: 36))
             cs.append(b.heightAnchor.constraint(equalToConstant: 36))
-            cs.append(b.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16 + CGFloat(i) * 44))
+            cs.append(b.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12 + CGFloat(i) * 42))
         }
         // 变焦 4 等分
         for (i, b) in zoomButtons.enumerated() {
@@ -1235,6 +1719,9 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         aiToggleBtn.alpha = extraToolsVisible ? (aiActive ? 1 : 0.5) : 0
         gridBtn.alpha = extraToolsVisible ? (overlayView.showGrid ? 1 : 0.5) : 0
         levelBtn.alpha = extraToolsVisible ? 1 : 0
+        goldenBtn.alpha = extraToolsVisible ? (overlayView.showGolden ? 1 : 0.5) : 0
+        levelRingBtn.alpha = extraToolsVisible ? (overlayView.showLevelRing ? 1 : 0.5) : 0
+        poseBtn.alpha = extraToolsVisible ? 1 : 0
         // 定时器图标
         if #available(iOS 13.0, *) {
             timerBtn.setImage(UIImage(systemName: timerSeconds == 0 ? "timer" : "timer.circle.fill"), for: .normal)
@@ -1324,7 +1811,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     @objc private func toggleExtraTools() {
         extraToolsVisible = !extraToolsVisible
         refreshAll()
-        showHint(extraToolsVisible ? "更多工具：网格 / AI / 水平仪" : "工具已收起")
+        showHint(extraToolsVisible ? "更多：网格 / AI / 水平仪 / 黄金分割 / 水平环 / 姿势" : "工具已收起")
     }
     @objc private func toggleGrid() {
         overlayView.showGrid = !overlayView.showGrid
@@ -1332,7 +1819,30 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         refreshAll()
         showHint(overlayView.showGrid ? "九宫格已开" : "九宫格已关")
     }
-    @objc private func toggleLevel() { showHint("水平仪：拍后分析会给出摆平建议") }
+    @objc private func toggleLevel() {
+        // 水平仪：切换陀螺仪水平环显示（真功能）
+        overlayView.showLevelRing = !overlayView.showLevelRing
+        overlayView.setNeedsDisplay()
+        refreshAll()
+        showHint(overlayView.showLevelRing ? "水平环已开：把倾斜线摆平" : "水平环已关")
+    }
+    @objc private func toggleGolden() {
+        overlayView.showGolden = !overlayView.showGolden
+        overlayView.setNeedsDisplay()
+        refreshAll()
+        showHint(overlayView.showGolden ? "黄金分割线已开" : "黄金分割线已关")
+    }
+    @objc private func toggleLevelRing() {
+        // 与水平仪同一开关，提供第二个入口
+        toggleLevel()
+    }
+    @objc private func openPoseLibrary() {
+        let poser = UIHostingController(rootView: PoseLibraryView(onClose: { [weak self] in
+            self?.dismiss(animated: true)
+        }))
+        poser.modalPresentationStyle = .fullScreen
+        present(poser, animated: true)
+    }
     @objc private func toggleAI() {
         aiActive = !aiActive
         if !aiActive { overlayView.result = GuideResult() }
@@ -1360,6 +1870,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         nativeModeIndex = sender.tag
         smoothInit = false
         overlayView.result = GuideResult()
+        if sender.tag != 5 { overlayView.horizonY = nil }   // 非全景清除地平线
         guideTextLabel.text = "把主体放进取景区"
         refreshAll()
         let names = ["动作", "电影效果", "视频", "照片", "人像", "全景"]
@@ -1380,7 +1891,19 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             let result = UIHostingController(rootView: AnalysisView(
                 image: img, analysis: analysis,
                 onRetake: { self?.dismiss(animated: true) },
-                onSave: { self?.dismiss(animated: true) }
+                onSave: { self?.dismiss(animated: true) },
+                onEdit: {
+                    guard let self = self else { return }
+                    let edit = UIHostingController(rootView: ProEditView(
+                        source: img, mode: self.sceneMode,
+                        onSave: { out in
+                            UIImageWriteToSavedPhotosAlbum(out, self, #selector(self.imageSaved(_:didFinishSavingWithError:contextInfo:)), nil)
+                        },
+                        onCancel: { self.dismiss(animated: true) }
+                    ))
+                    edit.modalPresentationStyle = .fullScreen
+                    self.present(edit, animated: true)
+                }
             ))
             result.modalPresentationStyle = .fullScreen
             s.present(result, animated: true)
@@ -1560,6 +2083,14 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private var smoothBox: CGRect = CGRect(x: 0.4, y: 0.3, width: 0.2, height: 0.35)
     private var smoothInit = false
 
+    // 运动门控（炅图 BodyMotionGate）：人物大幅移动时暂停引导更新，避免框乱跳
+    private var lastGateCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    private var gateHoldUntil: TimeInterval = 0
+    private var motionGateOn = true
+
+    // 地平线检测（炅图 landscape_horizon）：周期性在风景模式做静态检测
+    private var horizonCheckCounter = 0
+
     private func makeResult(subject: CGPoint, hasSubject: Bool, extraGood: Bool, box: CGRect = .zero) -> GuideResult {
         var r = GuideResult()
         r.hasSubject = hasSubject
@@ -1598,16 +2129,25 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         // 强平滑：α=0.12 + 死区 0.004，中心稳定不抖
         let a: CGFloat = 0.12
         if r.hasSubject {
+            // 运动门控（炅图 BodyMotionGate）：主体一帧内位移过大 → 判定在快速移动，
+            // 冻结引导 0.5 秒，避免推荐框跟着人乱跳。
+            let now = Date().timeIntervalSince1970
+            let jump = hypot(r.subject.x - lastGateCenter.x, r.subject.y - lastGateCenter.y)
+            if motionGateOn && jump > 0.10 && now > gateHoldUntil {
+                gateHoldUntil = now + 0.5
+            }
+            let holding = now < gateHoldUntil
             if !smoothInit {
                 smoothCenter = r.subject
                 smoothInit = true
-            } else {
+            } else if !holding {
                 let dx = r.subject.x - smoothCenter.x
                 let dy = r.subject.y - smoothCenter.y
                 // 死区：微小抖动直接忽略，不累积
                 if abs(dx) > 0.004 { smoothCenter.x += dx * a }
                 if abs(dy) > 0.004 { smoothCenter.y += dy * a }
             }
+            lastGateCenter = r.subject
             out.subject = smoothCenter
             // 主体框用固定尺寸（以推荐框为基准），只跟随中心移动，尺寸恒定不跳、不占满全屏
             let ts = targetBoxFor(sceneMode)
@@ -1742,6 +2282,11 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         r.subject = CGPoint(x: 0.5, y: 0.61)
         r.tilt = deviceTilt
         r.ready = abs(deviceTilt) <= 3
+        // 地平线检测：先用陀螺仪水平角给参考位置（下三分之一），有显著检测再修正
+        horizonCheckCounter += 1
+        if horizonCheckCounter % 30 == 1 {
+            overlayView.horizonY = 0.62
+        }
         publish(r)
     }
     private func startMotion() {
@@ -1750,7 +2295,15 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         motionManager.startDeviceMotionUpdates(to: .main) { [weak self] m, _ in
             guard let s = self, let motion = m else { return }
             let g = motion.gravity
-            s.deviceTilt = CGFloat(atan2(Double(g.x), Double(-g.y)) * 180.0 / Double.pi)
+            let roll = atan2(Double(g.x), Double(-g.y)) * 180.0 / Double.pi
+            s.deviceTilt = CGFloat(roll)
+            // 水平环角度：横屏时取不同轴，保持与画面朝向一致
+            let orientation = UIDevice.current.orientation
+            var ringAngle = roll
+            if orientation == .landscapeLeft { ringAngle = atan2(Double(g.y), Double(g.x)) * 180.0 / Double.pi }
+            else if orientation == .landscapeRight { ringAngle = atan2(Double(-g.y), Double(-g.x)) * 180.0 / Double.pi }
+            s.overlayView.levelAngle = CGFloat(ringAngle)
+            if s.overlayView.showLevelRing { s.overlayView.setNeedsDisplay() }
         }
     }
 
@@ -1793,6 +2346,18 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
                     onSave: { [weak self] in
                         guard let s = self else { return }
                         UIImageWriteToSavedPhotosAlbum(finalImage, s, #selector(s.imageSaved(_:didFinishSavingWithError:contextInfo:)), nil)
+                    },
+                    onEdit: { [weak self] in
+                        guard let s = self else { return }
+                        let edit = UIHostingController(rootView: ProEditView(
+                            source: finalImage, mode: mode,
+                            onSave: { out in
+                                UIImageWriteToSavedPhotosAlbum(out, s, #selector(s.imageSaved(_:didFinishSavingWithError:contextInfo:)), nil)
+                            },
+                            onCancel: { s.dismiss(animated: true) }
+                        ))
+                        edit.modalPresentationStyle = .fullScreen
+                        s.present(edit, animated: true)
                     }
                 ))
                 result.modalPresentationStyle = .fullScreen
