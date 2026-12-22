@@ -1037,6 +1037,7 @@ struct RoundedCornerShape: Shape {
 struct PoseSheetView: View {
     let mode: SceneMode
     var onClose: () -> Void
+    var onPick: ((PoseItem) -> Void)? = nil
     @State private var tab = 0
     @State private var picked: PoseItem?
     private let cats = ["全部", "全身", "七分", "半身", "特写"]
@@ -1103,22 +1104,40 @@ struct PoseSheetView: View {
                 }.frame(height: 270)
 
                 if let p = picked {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(p.title).font(.subheadline).bold().foregroundColor(accent)
-                        ForEach(p.points, id: \.self) { pt in
-                            HStack(alignment: .top, spacing: 6) {
-                                Text("•").foregroundColor(accent)
-                                Text(pt).font(.caption).foregroundColor(.white.opacity(0.85))
-                                Spacer(minLength: 0)
+                    // 选中姿势：左侧大图示例 + 右侧摆拍要点（炅图摄影师范例引导）
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(p.photo).resizable().scaledToFill()
+                            .frame(width: 92, height: 122).clipped().cornerRadius(8)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(p.title).font(.subheadline).bold().foregroundColor(accent)
+                            ForEach(p.points, id: \.self) { pt in
+                                HStack(alignment: .top, spacing: 5) {
+                                    Text("•").foregroundColor(accent)
+                                    Text(pt).font(.caption2).foregroundColor(.white.opacity(0.85))
+                                    Spacer(minLength: 0)
+                                }
                             }
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                     .padding().background(Color.white.opacity(0.07)).cornerRadius(10)
+
+                    Button(action: {
+                        onPick?(p)
+                        onClose()
+                    }) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "person.crop.square").foregroundColor(.black)
+                            Text("照着这个姿势摆").font(.subheadline).bold().foregroundColor(.black)
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 11)
+                        .background(accent).cornerRadius(22)
+                    }
                 }
 
                 HStack(spacing: 12) {
                     Button(action: onClose) {
-                        Text("跳过，直接构图").font(.subheadline).foregroundColor(.white)
+                        Text(picked == nil ? "跳过，直接构图" : "不用参考图，直接构图")
+                            .font(.subheadline).foregroundColor(.white)
                             .frame(maxWidth: .infinity).padding(.vertical, 12)
                             .background(Color.white.opacity(0.12)).cornerRadius(22)
                     }
@@ -1637,6 +1656,12 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let guideTextLabel = UILabel()             // 胶囊副标题（底层引用）
     private let aiBadge = UILabel()                    // 保留状态位（底层/校验引用）
 
+    // 姿势参考图浮层（选姿势后半透明叠在取景画面上照着摆）
+    private let poseRefView = UIView()
+    private let poseRefImg = UIImageView()
+    private let poseRefCloseBtn = UIButton(type: .system)
+    private var poseRefOn = false
+
     // 焦距 .5 / 1x / 2 / 3
     private let zoomCapsule = UIView()
     private var zoomButtons: [UIButton] = []
@@ -1692,6 +1717,15 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         previewLayer?.frame = previewBox.bounds
         overlayView.frame = previewBox.bounds
         shutterButton.layer.cornerRadius = shutterButton.bounds.width / 2
+        // 姿势参考图居中偏上，留出底部工具栏
+        let pb = previewBox.bounds
+        let refW = min(pb.width * 0.62, 260)
+        let refH = refW * 1.33
+        poseRefView.frame = CGRect(x: (pb.width - refW) / 2, y: pb.height * 0.16,
+                                   width: refW, height: refH)
+        poseRefImg.frame = poseRefView.bounds
+        poseRefCloseBtn.frame = CGRect(x: poseRefView.frame.midX - 55,
+                                       y: poseRefView.frame.maxY + 10, width: 110, height: 28)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -1773,6 +1807,26 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         poseBtn.layer.cornerRadius = 16
         topBtnAction(poseBtn, #selector(openPoseLibrary))
         previewBox.addSubview(poseBtn)
+
+        // ===== 姿势参考图浮层（半透明，位于构图线之下、取景画面之上）=====
+        poseRefView.isHidden = true
+        poseRefView.backgroundColor = UIColor.clear
+        poseRefView.layer.cornerRadius = 12
+        poseRefView.layer.borderWidth = 1.5
+        poseRefView.layer.borderColor = UIColor.white.withAlphaComponent(0.5).cgColor
+        poseRefView.clipsToBounds = true
+        poseRefImg.contentMode = .scaleAspectFit
+        poseRefImg.alpha = 0.62
+        poseRefView.addSubview(poseRefImg)
+        previewBox.insertSubview(poseRefView, belowSubview: overlayView)
+        poseRefCloseBtn.setTitle("✕ 收起参考图", for: .normal)
+        poseRefCloseBtn.titleLabel?.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
+        poseRefCloseBtn.tintColor = .white
+        poseRefCloseBtn.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        poseRefCloseBtn.layer.cornerRadius = 14
+        poseRefCloseBtn.addTarget(self, action: #selector(closePoseRef), for: .touchUpInside)
+        poseRefCloseBtn.isHidden = true
+        previewBox.addSubview(poseRefCloseBtn)
 
         // ===== 焦距 .5 / 1x / 2 / 3 =====
         view.addSubview(zoomCapsule)
@@ -2185,13 +2239,29 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         toggleLevel()
     }
     @objc private func openPoseLibrary() {
-        // 炅图样式：底部弹出的「推荐姿势」卡片
-        let sheet = UIHostingController(rootView: PoseSheetView(mode: sceneMode, onClose: { [weak self] in
-            self?.dismiss(animated: true)
-        }))
+        // 炅图样式：底部弹出的「推荐姿势」卡片（选姿势 → 大图 + 要点 → 可叠加参考图照着摆）
+        let sheet = UIHostingController(rootView: PoseSheetView(
+            mode: sceneMode,
+            onClose: { [weak self] in self?.dismiss(animated: true) },
+            onPick: { [weak self] item in self?.applyPoseRef(item) }
+        ))
         sheet.modalPresentationStyle = .overFullScreen
         sheet.view.backgroundColor = UIColor.black.withAlphaComponent(0.5)
         present(sheet, animated: true)
+    }
+    private func applyPoseRef(_ item: PoseItem) {
+        guard let img = UIImage(named: item.photo) else { return }
+        poseRefImg.image = img
+        poseRefView.isHidden = false
+        poseRefCloseBtn.isHidden = false
+        poseRefOn = true
+        showHint("已载入「\(item.title)」参考图，照着摆")
+    }
+    @objc private func closePoseRef() {
+        poseRefView.isHidden = true
+        poseRefCloseBtn.isHidden = true
+        poseRefImg.image = nil
+        poseRefOn = false
     }
     @objc private func toggleAI() {
         aiActive = !aiActive
