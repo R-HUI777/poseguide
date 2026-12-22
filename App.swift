@@ -2476,7 +2476,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard aiActive else { return }
         frameCounter += 1
-        if frameCounter % 3 != 0 { return }
+        if frameCounter % 2 != 0 { return }
         switch sceneMode {
         case .object: detectPhoto(sampleBuffer)
         case .portrait: detectPortrait(sampleBuffer)
@@ -2537,26 +2537,29 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         // 原始检测框面积（只用于"太小/太满"判断，不参与绘制）
         let rawArea = r.subjectBox.width * r.subjectBox.height
 
-        // 强平滑：α=0.12 + 死区 0.004，中心稳定不抖
-        let a: CGFloat = 0.12
+        // 快跟平滑：位移大时快速跟随、微动时轻度平滑，兼顾跟手与稳定
         if r.hasSubject {
-            // 运动门控（炅图 BodyMotionGate）：主体一帧内位移过大 → 判定在快速移动，
-            // 冻结引导 0.5 秒，避免推荐框跟着人乱跳。
+            // 运动门控（炅图 BodyMotionGate）：仅极快甩动时短暂抑制，正常移动不再冻结
             let now = Date().timeIntervalSince1970
             let jump = hypot(r.subject.x - lastGateCenter.x, r.subject.y - lastGateCenter.y)
-            if motionGateOn && jump > 0.10 && now > gateHoldUntil {
-                gateHoldUntil = now + 0.5
+            if motionGateOn && jump > 0.22 && now > gateHoldUntil {
+                gateHoldUntil = now + 0.12
             }
             let holding = now < gateHoldUntil
             if !smoothInit {
                 smoothCenter = r.subject
                 smoothInit = true
-            } else if !holding {
+            } else {
                 let dx = r.subject.x - smoothCenter.x
                 let dy = r.subject.y - smoothCenter.y
+                let dist = hypot(dx, dy)
                 // 死区：微小抖动直接忽略，不累积
-                if abs(dx) > 0.004 { smoothCenter.x += dx * a }
-                if abs(dy) > 0.004 { smoothCenter.y += dy * a }
+                if dist > 0.002 {
+                    // 自适应 α：大幅移动快跟，小幅微动轻平滑；门控期也保持跟随，不卡死
+                    let a: CGFloat = holding ? 0.30 : (dist > 0.05 ? 0.65 : (dist > 0.015 ? 0.45 : 0.30))
+                    smoothCenter.x += dx * a
+                    smoothCenter.y += dy * a
+                }
             }
             lastGateCenter = r.subject
             out.subject = smoothCenter
