@@ -1742,15 +1742,12 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         previewLayer?.frame = previewBox.bounds
         overlayView.frame = previewBox.bounds
         shutterButton.layer.cornerRadius = shutterButton.bounds.width / 2
-        // 姿势参考图居中偏上，留出底部工具栏
+        // 姿势参考图全屏铺满取景画面，照着摆
         let pb = previewBox.bounds
-        let refW = min(pb.width * 0.62, 260)
-        let refH = refW * 1.33
-        poseRefView.frame = CGRect(x: (pb.width - refW) / 2, y: pb.height * 0.16,
-                                   width: refW, height: refH)
+        poseRefView.frame = pb
         poseRefImg.frame = poseRefView.bounds
-        poseRefCloseBtn.frame = CGRect(x: poseRefView.frame.midX - 55,
-                                       y: poseRefView.frame.maxY + 10, width: 110, height: 28)
+        poseRefCloseBtn.frame = CGRect(x: (pb.width - 110) / 2,
+                                       y: pb.height * 0.72, width: 110, height: 30)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -1836,11 +1833,10 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         // ===== 姿势参考图浮层（半透明，位于构图线之下、取景画面之上）=====
         poseRefView.isHidden = true
         poseRefView.backgroundColor = UIColor.clear
-        poseRefView.layer.cornerRadius = 12
-        poseRefView.layer.borderWidth = 1.5
-        poseRefView.layer.borderColor = UIColor.white.withAlphaComponent(0.5).cgColor
+        poseRefView.layer.cornerRadius = 0
+        poseRefView.layer.borderWidth = 0
         poseRefView.clipsToBounds = true
-        poseRefImg.contentMode = .scaleAspectFit
+        poseRefImg.contentMode = .scaleAspectFill
         poseRefImg.alpha = 0.62
         poseRefView.addSubview(poseRefImg)
         previewBox.insertSubview(poseRefView, belowSubview: overlayView)
