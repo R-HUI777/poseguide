@@ -2504,11 +2504,17 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         return r
     }
 
-    /// 各模式的固定推荐构图框（归一化）。人像→左三分点竖框；风景→下三分之一横线带；物品→居中方框
+    /// 各模式的固定推荐构图框（归一化）。
+    /// 人像自拍→居中锚定人像圈（对标炅图 _anchorPortraitRing）；后置拍别人→左三分点竖框；
+    /// 风景→下三分之一横线带；物品→居中方框
     private func targetBoxFor(_ mode: SceneMode) -> CGRect {
         switch mode {
         case .portrait:
-            // 主体放在左三分点，竖构图（收紧尺寸，避免框过大）
+            // 前置自拍：人天然在画面中央，推荐框居中放宽，进框即绿（炅图人像锚定圈 + 距离建议）
+            if isFront {
+                return CGRect(x: 0.28, y: 0.14, width: 0.44, height: 0.62)
+            }
+            // 后置拍别人：主体放左三分点，竖构图
             return CGRect(x: 0.13, y: 0.18, width: 0.26, height: 0.54)
         case .scene:
             // 风景：地平线落在下三分之一，推荐一个横向区域
@@ -2585,23 +2591,30 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             let c = out.subject
             let tc = CGPoint(x: tb.midX, y: tb.midY)
             let dx = c.x - tc.x, dy = c.y - tc.y
-            let inX = abs(dx) < tb.width * 0.5
-            let inY = abs(dy) < tb.height * 0.5
+            // 到位容差放宽到框宽的 60%，进框即绿；面积只给距离建议，不卡住到位
+            let inX = abs(dx) < tb.width * 0.60
+            let inY = abs(dy) < tb.height * 0.60
             let area = rawArea
             let who = sceneMode == .portrait ? "人" : "物品"
-            if inX && inY && area >= 0.04 && area <= 0.55 {
+            if inX && inY {
                 out.ready = true
-                out.advice = "✓ 位置很好，可以拍了"
-            } else if abs(dx) > tb.width * 0.5 {
-                out.advice = dx > 0 ? "往左移手机，让\(who)靠左" : "往右移手机，让\(who)靠右"
-            } else if dy > tb.height * 0.5 {
-                out.advice = "把手机抬高一点"
-            } else if dy < -tb.height * 0.5 {
+                // 炅图 DistanceAdvisor：位置对了再给远近建议，但不影响绿色到位
+                if area < 0.05 {
+                    out.advice = "✓ 位置对了，离近一点更好"
+                } else if area > 0.75 {
+                    out.advice = "✓ 位置对了，退后一点更好"
+                } else {
+                    out.advice = "✓ 位置很好，可以拍了"
+                }
+            } else if abs(dx) >= tb.width * 0.60 {
+                // 相机光学：手机往右移 → 画面里的人往左移；反之亦然（方向不能反）
+                out.advice = dx > 0 ? "往右移手机，让\(who)靠左" : "往左移手机，让\(who)靠右"
+            } else if dy > tb.height * 0.60 {
+                // 人偏下（y 大）→ 想让人往上移 → 手机往下放低
                 out.advice = "把手机放低一点"
-            } else if area < 0.04 {
-                out.advice = "离近一点，\(who)太小"
             } else {
-                out.advice = "退后一点，\(who)太满"
+                // 人偏上（y 小）→ 想让人往下移 → 手机往上抬高
+                out.advice = "把手机抬高一点"
             }
         }
         out.desc = out.advice
