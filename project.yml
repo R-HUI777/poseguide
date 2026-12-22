@@ -16,9 +16,10 @@ targets:
     platform: iOS
     sources:
       - App.swift
+      - path: res
     settings:
       GENERATE_INFOPLIST_FILE: YES
-      INFOPLIST_KEY_CFBundleDisplayName: "构图教练"
+      INFOPLIST_KEY_CFBundleDisplayName: "灵图智能相机"
       INFOPLIST_KEY_NSCameraUsageDescription: "需要使用相机进行实时构图引导"
       INFOPLIST_KEY_NSMicrophoneUsageDescription: "需要使用麦克风录制视频声音"
       INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "需要读取相册，在相机底部显示最近一张照片"
