@@ -716,21 +716,25 @@ final class CompositionOverlayView: UIView {
         ctx.restoreGState()
     }
 
-    /// 检测到的主体框（平滑后）：白色实线，到位变绿
+    /// 检测到的主体位置（平滑后）：只画一个跟随移动的小圆点，不再画整个框
     private func drawSubjectBox(_ ctx: CGContext, _ box: CGRect, ready: Bool) {
         ctx.saveGState()
-        ctx.setStrokeColor((ready ? greenC : UIColor.white.withAlphaComponent(0.85)).cgColor)
-        ctx.setLineWidth(2)
-        ctx.addPath(UIBezierPath(roundedRect: box, cornerRadius: 8).cgPath)
+        let c = CGPoint(x: box.midX, y: box.midY)
+        let col = ready ? greenC : UIColor.white.withAlphaComponent(0.92)
+        ctx.setFillColor(col.cgColor)
+        ctx.fillEllipse(in: CGRect(x: c.x - 5, y: c.y - 5, width: 10, height: 10))
+        ctx.setStrokeColor(col.cgColor)
+        ctx.setLineWidth(1.5)
+        ctx.addEllipse(in: CGRect(x: c.x - 9, y: c.y - 9, width: 18, height: 18))
         ctx.strokePath()
         ctx.restoreGState()
     }
 
-    /// 炅图 shot4：推荐框底部脚点 → 主体框下缘对准点，白虚线连线
+    /// 推荐框底部脚点 → 跟随主体移动的小圆点，白虚线连线
     private func drawGuideLink(_ ctx: CGContext, _ tb: CGRect, _ sb: CGRect, ready: Bool) {
         ctx.saveGState()
         let foot = CGPoint(x: tb.midX, y: tb.maxY - 10)         // 推荐站位脚点（固定）
-        let aim = CGPoint(x: sb.midX, y: sb.maxY - 10)          // 主体当前脚点（已强平滑）
+        let aim = CGPoint(x: sb.midX, y: sb.midY)               // 主体当前中心点（已平滑）
         let col = ready ? greenC : UIColor.white.withAlphaComponent(0.75)
         ctx.setStrokeColor(col.cgColor)
         ctx.setLineWidth(1.5)
@@ -738,14 +742,11 @@ final class CompositionOverlayView: UIView {
         ctx.move(to: foot); ctx.addLine(to: aim)
         ctx.strokePath()
         ctx.setLineDash(phase: 0, lengths: [])
-        // 脚点（空心圆 + 十字，炅图站位标记）
+        // 脚点（空心圆，炅图站位标记）
         ctx.setStrokeColor((ready ? greenC : amber).cgColor)
         ctx.setLineWidth(2)
         ctx.addEllipse(in: CGRect(x: foot.x - 8, y: foot.y - 8, width: 16, height: 16))
         ctx.strokePath()
-        // 主体对准点（实心小圆）
-        ctx.setFillColor(col.cgColor)
-        ctx.fillEllipse(in: CGRect(x: aim.x - 4, y: aim.y - 4, width: 8, height: 8))
         ctx.restoreGState()
     }
 }
@@ -1837,7 +1838,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         poseRefView.layer.borderWidth = 0
         poseRefView.clipsToBounds = true
         poseRefImg.contentMode = .scaleAspectFill
-        poseRefImg.alpha = 0.62
+        poseRefImg.alpha = 0.38
         poseRefView.addSubview(poseRefImg)
         previewBox.insertSubview(poseRefView, belowSubview: overlayView)
         poseRefCloseBtn.setTitle("✕ 收起参考图", for: .normal)
