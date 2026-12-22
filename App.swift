@@ -94,15 +94,24 @@ struct PoseGuideApp: App {
     }
 }
 
-/// 启动路由：正常直接进相机；上次崩过则进诊断页
+/// 启动路由：首次进摄影师引导页；之后直接进相机；上次崩过则进诊断页
 struct AppRoot: View {
     @State private var showCamera = false
+    @State private var showIntro = false
+    @State private var initMode = 0
     @State private var booted = false
 
     var body: some View {
         Group {
             if showCamera {
-                CameraView().ignoresSafeArea()
+                CameraView(initMode: initMode).ignoresSafeArea()
+            } else if showIntro {
+                IntroView(onStart: { mode in
+                    initMode = mode
+                    showIntro = false
+                    LaunchGuard.shared.markLaunching()
+                    showCamera = true
+                })
             } else {
                 DiagnosticView(onEnter: {
                     LaunchGuard.shared.markLaunching()
@@ -115,9 +124,82 @@ struct AppRoot: View {
             booted = true
             if LaunchGuard.shared.crashedLastTime {
                 // 上次崩了：停在本页显示原因
+            } else if !UserDefaults.standard.bool(forKey: "jiongtu_intro_seen") {
+                showIntro = true
             } else {
                 LaunchGuard.shared.markLaunching()
                 showCamera = true
+            }
+        }
+    }
+}
+
+/// 炅图引导页（shot0）：双摄影师 Lumi / Vista + 底部跳过直接构图
+struct IntroView: View {
+    var onStart: (Int) -> Void
+    private let yellow = Color(red: 1.0, green: 0.85, blue: 0.27)
+    var body: some View {
+        ZStack {
+            Color(red: 0.99, green: 0.96, blue: 0.86).ignoresSafeArea()
+            VStack(spacing: 0) {
+                Spacer(minLength: 20)
+                // Logo + 标题
+                HStack(spacing: 10) {
+                    Image("app_logo").resizable().scaledToFit().frame(width: 46, height: 46)
+                    Text("灵图智能相机").font(.system(size: 26, weight: .bold)).foregroundColor(Color(red: 0.12, green: 0.12, blue: 0.12))
+                }
+                Text("人像摄影师 Lumi · 风景摄影师 Vista").font(.subheadline).foregroundColor(Color(red: 0.35, green: 0.35, blue: 0.35))
+                    .padding(.top, 6)
+
+                // 双摄影师卡片
+                VStack(spacing: 12) {
+                    Button(action: { UserDefaults.standard.set(true, forKey: "jiongtu_intro_seen"); onStart(0) }) {
+                        HStack(spacing: 12) {
+                            Image("intro_lumi").resizable().scaledToFill().frame(width: 76, height: 130).clipped().cornerRadius(12)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("人像构图引导").font(.headline).bold().foregroundColor(.black)
+                                Text("Lumi 人像摄影师").font(.caption).foregroundColor(.gray)
+                                Text("擅长捕捉人物神态，提供构图姿势参考").font(.caption).foregroundColor(Color(red: 0.4, green: 0.4, blue: 0.4))
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(12).background(Color.white).cornerRadius(16)
+                    }
+                    Button(action: { UserDefaults.standard.set(true, forKey: "jiongtu_intro_seen"); onStart(1) }) {
+                        HStack(spacing: 12) {
+                            Image("intro_vista").resizable().scaledToFill().frame(width: 76, height: 130).clipped().cornerRadius(12)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("风景构图推荐").font(.headline).bold().foregroundColor(.black)
+                                Text("Vista 风景摄影师").font(.caption).foregroundColor(.gray)
+                                Text("记录生活，也记录美好 · 长焦选主体引导取景").font(.caption).foregroundColor(Color(red: 0.4, green: 0.4, blue: 0.4))
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(12).background(Color.white).cornerRadius(16)
+                    }
+                }
+                .padding(.horizontal, 20).padding(.top, 24)
+
+                // 底部四功能说明
+                HStack(spacing: 0) {
+                    ForEach(["智能构图", "AI美学推荐", "智能滤镜", "一键出片"], id: \.self) { t in
+                        Text(t).font(.caption).foregroundColor(Color(red: 0.35, green: 0.35, blue: 0.35))
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .padding(.vertical, 14).padding(.horizontal, 8)
+                .background(Color.white).cornerRadius(18)
+                .padding(.horizontal, 20).padding(.top, 20)
+
+                Spacer(minLength: 20)
+
+                // 跳过，直接构图（通用构图进相机）
+                Button(action: { UserDefaults.standard.set(true, forKey: "jiongtu_intro_seen"); onStart(2) }) {
+                    Text("跳过，直接构图").font(.headline).bold().foregroundColor(.black)
+                        .frame(maxWidth: .infinity).padding(.vertical, 16)
+                        .background(yellow).cornerRadius(24)
+                }
+                .padding(.horizontal, 24).padding(.bottom, 30)
             }
         }
     }
@@ -154,7 +236,12 @@ struct DiagnosticView: View {
 }
 
 struct CameraView: UIViewControllerRepresentable {
-    func makeUIViewController(context: Context) -> CameraViewController { CameraViewController() }
+    var initMode: Int = 0
+    func makeUIViewController(context: Context) -> CameraViewController {
+        let vc = CameraViewController()
+        vc.initialComposeMode = initMode
+        return vc
+    }
     func updateUIViewController(_ uiViewController: CameraViewController, context: Context) {}
 }
 
@@ -425,6 +512,13 @@ final class CompositionOverlayView: UIView {
             drawSubjectBox(ctx, sb, ready: result.ready)
         }
 
+        // 炅图引导连线：固定脚点 → 平滑主体框（还原 shot4 白虚线，不引入飘动点）
+        if result.targetBox != .zero && result.hasSubject && result.subjectBox != .zero {
+            let tb = normalizedRect(result.targetBox, in: r)
+            let sb = normalizedRect(result.subjectBox, in: r)
+            drawGuideLink(ctx, tb, sb, ready: result.ready)
+        }
+
         // 人像骨架
         if !result.poseJoints.isEmpty { drawSkeleton(ctx, result.poseJoints, r) }
 
@@ -604,6 +698,29 @@ final class CompositionOverlayView: UIView {
         ctx.setLineWidth(2)
         ctx.addPath(UIBezierPath(roundedRect: box, cornerRadius: 8).cgPath)
         ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    /// 炅图 shot4：推荐框底部脚点 → 主体框下缘对准点，白虚线连线
+    private func drawGuideLink(_ ctx: CGContext, _ tb: CGRect, _ sb: CGRect, ready: Bool) {
+        ctx.saveGState()
+        let foot = CGPoint(x: tb.midX, y: tb.maxY - 10)         // 推荐站位脚点（固定）
+        let aim = CGPoint(x: sb.midX, y: sb.maxY - 10)          // 主体当前脚点（已强平滑）
+        let col = ready ? greenC : UIColor.white.withAlphaComponent(0.75)
+        ctx.setStrokeColor(col.cgColor)
+        ctx.setLineWidth(1.5)
+        ctx.setLineDash(phase: 0, lengths: [5, 5])
+        ctx.move(to: foot); ctx.addLine(to: aim)
+        ctx.strokePath()
+        ctx.setLineDash(phase: 0, lengths: [])
+        // 脚点（空心圆 + 十字，炅图站位标记）
+        ctx.setStrokeColor((ready ? greenC : amber).cgColor)
+        ctx.setLineWidth(2)
+        ctx.addEllipse(in: CGRect(x: foot.x - 8, y: foot.y - 8, width: 16, height: 16))
+        ctx.strokePath()
+        // 主体对准点（实心小圆）
+        ctx.setFillColor(col.cgColor)
+        ctx.fillEllipse(in: CGRect(x: aim.x - 4, y: aim.y - 4, width: 8, height: 8))
         ctx.restoreGState()
     }
 }
@@ -819,20 +936,40 @@ func renderWatermark(_ image: UIImage, template: WatermarkTemplate, meta: Waterm
 /// 姿势参考卡（对应炅图 PoseLibrary / PhotographerReveal，端上文案版）
 struct PoseItem: Identifiable {
     let id = UUID()
-    let category: String
+    let category: String      // 人像 / 风景 / 物品
+    let sizeTag: String       // 全身 / 七分 / 半身 / 特写（对应炅图标签筛选）
     let title: String
     let icon: String
+    let photo: String         // 打包进 App bundle 的真人示例图名
     let points: [String]
 }
 
 let POSE_LIBRARY: [PoseItem] = [
-    PoseItem(category: "人像", title: "三分点站姿", icon: "person.fill", points: ["人物站在画面左或右三分之一竖线", "身体微侧，重心放在一条腿上", "眼睛落在上三分之一线附近", "头顶留出一点呼吸空间"]),
-    PoseItem(category: "人像", title: "半身回眸", icon: "person.crop.circle", points: ["先站好再回头看镜头", "肩膀与脸形成轻微角度", "下巴微收，避免仰拍", "背景选干净、虚化明显处"]),
-    PoseItem(category: "人像", title: "坐姿伸腿", icon: "figure.walk", points: ["坐在画面下三分之一处", "一条腿伸直显修长", "手自然搭在腿或支撑物上", "镜头略高于视线"]),
-    PoseItem(category: "风景", title: "地平线三分", icon: "square.grid.2x2", points: ["地平线放在下三分之一更有天空", "打开水平仪把手机摆平", "找一个前景做引导线", "等光线柔和的时段"]),
-    PoseItem(category: "风景", title: "引导线构图", icon: "arrow.left.and.right", points: ["用道路、栏杆、河流做引导线", "引导线指向主体或消失点", "主体放在三分点", "压低机位增强纵深"]),
-    PoseItem(category: "物品", title: "居中特写", icon: "scope", points: ["主体放画面正中", "靠近让主体占画面 40%~60%", "背景干净、避免杂物", "从主体高度平拍"]),
-    PoseItem(category: "物品", title: "俯拍平铺", icon: "sun.max.fill", points: ["手机正对下方俯拍", "物品摆成网格或对称", "保持光线均匀无阴影", "留出四周留白"]),
+    // 人像：对应炅图「推荐姿势」shot2 的真人姿势网格
+    PoseItem(category: "人像", sizeTag: "七分", title: "回头双比耶", icon: "person.fill", photo: "pose_1",
+             points: ["身体侧对镜头，回头看镜头笑", "双手在脸侧比耶，肘部放松", "重心放一条腿，另一条腿前伸", "人放在画面黄金分割竖线上"]),
+    PoseItem(category: "人像", sizeTag: "半身", title: "回眸望海", icon: "person.crop.circle", photo: "pose_2",
+             points: ["侧身站立再缓缓回眸", "肩膀与脸形成轻微角度", "下巴微收，眼神看镜头", "背景选干净、光线柔和处"]),
+    PoseItem(category: "人像", sizeTag: "全身", title: "草地坐姿", icon: "figure.walk", photo: "pose_3",
+             points: ["坐在画面下三分之一处", "一条腿伸直、一条腿屈起", "手自然搭在腿或支撑物上", "镜头略高于视线，留天留白"]),
+    PoseItem(category: "人像", sizeTag: "半身", title: "捧杯仰望", icon: "cup.and.saucer.fill", photo: "pose_4",
+             points: ["双手捧杯靠近下巴", "视线微微上扬看远处", "侧脸轮廓清晰、补光在脸部", "背景虚化突出人物"]),
+    PoseItem(category: "人像", sizeTag: "特写", title: "抱物撩发", icon: "person.crop.circle.fill", photo: "pose_5",
+             points: ["抱住玩偶或道具增加亲和感", "一只手轻撩耳侧头发", "眼神直视镜头，表情放松", "半身构图，头顶留呼吸空间"]),
+    PoseItem(category: "人像", sizeTag: "半身", title: "举起美食", icon: "fork.knife", photo: "pose_6",
+             points: ["把食物举到脸侧齐平位置", "身体微前倾，笑容自然", "食物与脸都清晰对焦", "俯角 15° 更有食欲感"]),
+    // 风景：对应炅图「风景摄影师 Vista」示例
+    PoseItem(category: "风景", sizeTag: "全身", title: "云海三分", icon: "cloud.sun.fill", photo: "show_vista_1",
+             points: ["地平线放在下三分之一更有天空", "打开水平环把手机摆平", "用山脊做引导线", "等光线柔和的时段"]),
+    PoseItem(category: "风景", sizeTag: "全身", title: "引导线构图", icon: "arrow.left.and.right", photo: "show_vista_2",
+             points: ["用溪流、道路做引导线", "引导线指向主体或消失点", "主体放三分点", "压低机位增强纵深"]),
+    PoseItem(category: "风景", sizeTag: "全身", title: "星空对称", icon: "sparkles", photo: "show_vista_3",
+             points: ["山脊居中做对称构图", "地平线摆平，找前景呼应", "长曝光收更多星光", "关闭闪光灯与补光"]),
+    // 物品
+    PoseItem(category: "物品", sizeTag: "特写", title: "居中特写", icon: "scope", photo: "pose_6",
+             points: ["主体放画面正中", "靠近让主体占画面 40%~60%", "背景干净、避免杂物", "从主体高度平拍"]),
+    PoseItem(category: "物品", sizeTag: "特写", title: "俯拍平铺", icon: "sun.max.fill", photo: "pose_4",
+             points: ["手机正对下方俯拍", "物品摆成网格或对称", "保持光线均匀无阴影", "留出四周留白"]),
 ]
 
 struct PoseLibraryView: View {
@@ -904,9 +1041,15 @@ struct PoseSheetView: View {
     @State private var picked: PoseItem?
     private let cats = ["全部", "全身", "七分", "半身", "特写"]
     private let accent = Color(red: 1.0, green: 0.78, blue: 0.34)
+    private var category: String {
+        mode == .scene ? "风景" : (mode == .object ? "物品" : "人像")
+    }
+    private var baseItems: [PoseItem] {
+        let base = POSE_LIBRARY.filter { $0.category == category }
+        return base.isEmpty ? POSE_LIBRARY.filter { $0.category == "人像" } : base
+    }
     private var items: [PoseItem] {
-        let base = POSE_LIBRARY.filter { mode == .scene ? $0.category == "风景" : (mode == .object ? $0.category == "物品" : $0.category == "人像") }
-        return base.isEmpty ? POSE_LIBRARY : base
+        tab == 0 ? baseItems : baseItems.filter { $0.sizeTag == cats[tab] }
     }
     var body: some View {
         VStack(spacing: 0) {
@@ -922,7 +1065,7 @@ struct PoseSheetView: View {
                 Text("识别到「\(mode == .scene ? "室外" : "室内")」，适合的姿势排在前面")
                     .font(.caption).foregroundColor(.white.opacity(0.6)).frame(maxWidth: .infinity, alignment: .leading)
 
-                // 标签筛选
+                // 标签筛选（真生效）
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(0..<cats.count, id: \.self) { i in
@@ -935,26 +1078,29 @@ struct PoseSheetView: View {
                     }
                 }
 
-                // 姿势网格
+                // 姿势网格（3 列，炅图 shot2 样式 + 真人示例图）
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                         ForEach(items) { item in
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 ZStack(alignment: .topLeading) {
-                                    RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.1))
-                                        .frame(height: 120)
-                                        .overlay(Image(systemName: item.icon).font(.system(size: 40)).foregroundColor(accent.opacity(0.8)))
-                                    Text("适合").font(.caption2).bold().padding(.horizontal, 8).padding(.vertical, 3)
-                                        .background(accent).foregroundColor(.black).cornerRadius(8).padding(6)
+                                    RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.1))
+                                        .frame(height: 118)
+                                        .overlay(
+                                            Image(item.photo).resizable().scaledToFill()
+                                                .frame(height: 118).clipped().cornerRadius(8)
+                                        )
+                                    Text("适合").font(.caption2).bold().padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(accent).foregroundColor(.black).cornerRadius(6).padding(4)
                                 }
-                                Text(item.title).font(.subheadline).foregroundColor(.white)
-                                Text(item.points.first ?? "").font(.caption2).foregroundColor(.white.opacity(0.6))
-                                    .lineLimit(1)
+                                Text(item.title).font(.caption).foregroundColor(.white).lineLimit(1)
+                                Text("\(item.sizeTag) · \(category == "人像" ? "站姿" : "构图")")
+                                    .font(.caption2).foregroundColor(.white.opacity(0.55)).lineLimit(1)
                             }
                             .onTapGesture { picked = item }
                         }
                     }
-                }.frame(height: 280)
+                }.frame(height: 270)
 
                 if let p = picked {
                     VStack(alignment: .leading, spacing: 4) {
@@ -1482,6 +1628,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let modeSub = UILabel()
     private let modeArrow = UIImageView()
     private var composeMode = 0                // 0人像 1风景 2通用
+    var initialComposeMode = 0                 // 引导页选择的初始模式
 
     // 取景区浮层
     private let flashBtn = UIButton(type: .system)     // 左上闪光灯圆钮
@@ -1509,14 +1656,11 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     private let shutterButton = UIButton(type: .custom)
     private let aiComposeBtn = UIButton(type: .system)
 
-    // 底部五宫格：相册 / 广场 / 相机 / 签到 / 我的
+    // 底部导航：相册 / 相机
     private let bottomTabs = UIStackView()
     private let albumBtn = UIButton(type: .system)
     private let albumThumb = UIImageView()
-    private let squareBtn = UIButton(type: .system)
     private let cameraTabBtn = UIButton(type: .system)
-    private let checkinBtn = UIButton(type: .system)
-    private let mineBtn = UIButton(type: .system)
 
     // 记录原生模式索引（底层人像虚化判断依赖：4人像 / 1电影效果）
     private var nativeModeIndex = 3
@@ -1531,6 +1675,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         super.viewDidLoad()
         view.backgroundColor = .black
         LaunchGuard.shared.installCrashHandler()
+        composeMode = initialComposeMode
         setupPreview()
         setupUI()
         observeLife()
@@ -1688,7 +1833,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         aiComposeBtn.tintColor = .white
         topBtnAction(aiComposeBtn, #selector(tapAICompose))
 
-        // ===== 底部五宫格：相册 / 广场 / 相机 / 签到 / 我的 =====
+        // ===== 底部导航：相册 / 相机（居中） =====
         view.addSubview(bottomTabs)
         bottomTabs.axis = .horizontal
         bottomTabs.distribution = .equalSpacing
@@ -1706,18 +1851,8 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         bottomTabs.addArrangedSubview(albumBtn)
         loadAlbumThumb()
 
-        tabItem(squareBtn, title: "广场", symbol: "square.grid.3x3.fill", tag: 0)
         tabItem(cameraTabBtn, title: "相机", symbol: "camera.fill", tag: 1)
-        tabItem(checkinBtn, title: "签到", symbol: "calendar.badge.checkmark", tag: 2)
-        tabItem(mineBtn, title: "我的", symbol: "person.circle.fill", tag: 3)
-        squareBtn.addTarget(self, action: #selector(tapBottomTab(_:)), for: .touchUpInside)
-        cameraTabBtn.addTarget(self, action: #selector(tapBottomTab(_:)), for: .touchUpInside)
-        checkinBtn.addTarget(self, action: #selector(tapBottomTab(_:)), for: .touchUpInside)
-        mineBtn.addTarget(self, action: #selector(tapBottomTab(_:)), for: .touchUpInside)
-        bottomTabs.addArrangedSubview(squareBtn)
         bottomTabs.addArrangedSubview(cameraTabBtn)
-        bottomTabs.addArrangedSubview(checkinBtn)
-        bottomTabs.addArrangedSubview(mineBtn)
 
         // 提示气泡
         hintLabel.textColor = .white
@@ -1734,7 +1869,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
                              guideTextLabel, modeArrow, aiBadge, flashBtn, settingsBtn, poseBtn,
                              zoomCapsule, toolRow, selectSubjectBtn, paletteBtn, ratioBtn, flipBtn,
                              filterBallBtn, shutterButton, aiComposeBtn, bottomTabs, albumBtn,
-                             albumThumb, squareBtn, cameraTabBtn, checkinBtn, mineBtn, hintLabel]
+                             albumThumb, cameraTabBtn, hintLabel]
         all.forEach { $0.translatesAutoresizingMaskIntoConstraints = false }
 
         let sa = view.safeAreaLayoutGuide
@@ -1820,9 +1955,9 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             aiComposeBtn.widthAnchor.constraint(equalToConstant: 100),
             aiComposeBtn.heightAnchor.constraint(equalToConstant: 40),
 
-            // 底部五宫格
-            bottomTabs.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            bottomTabs.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            // 底部导航（相册 / 相机，居中对称）
+            bottomTabs.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            bottomTabs.widthAnchor.constraint(equalToConstant: 180),
             bottomTabs.bottomAnchor.constraint(equalTo: sa.bottomAnchor, constant: -6),
             bottomTabs.heightAnchor.constraint(equalToConstant: 52),
             albumBtn.widthAnchor.constraint(equalToConstant: 40),
@@ -1831,14 +1966,8 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
             albumThumb.leadingAnchor.constraint(equalTo: albumBtn.leadingAnchor),
             albumThumb.trailingAnchor.constraint(equalTo: albumBtn.trailingAnchor),
             albumThumb.bottomAnchor.constraint(equalTo: albumBtn.bottomAnchor),
-            squareBtn.widthAnchor.constraint(equalToConstant: 52),
-            squareBtn.heightAnchor.constraint(equalToConstant: 52),
             cameraTabBtn.widthAnchor.constraint(equalToConstant: 52),
             cameraTabBtn.heightAnchor.constraint(equalToConstant: 52),
-            checkinBtn.widthAnchor.constraint(equalToConstant: 52),
-            checkinBtn.heightAnchor.constraint(equalToConstant: 52),
-            mineBtn.widthAnchor.constraint(equalToConstant: 52),
-            mineBtn.heightAnchor.constraint(equalToConstant: 52),
 
             // 提示
             hintLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -1965,13 +2094,9 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         // 比例按钮
         ratioBtn.setTitle(ratioLabels[ratioIndex], for: .normal)
 
-        // 底部相机 tab 常亮，其余灰
+        // 底部相机 tab 常亮（高亮黄）
         cameraTabBtn.tintColor = yellow
         cameraTabBtn.setTitleColor(yellow, for: .normal)
-        for b in [squareBtn, checkinBtn, mineBtn] {
-            b.tintColor = UIColor.white.withAlphaComponent(0.6)
-            b.setTitleColor(UIColor.white.withAlphaComponent(0.6), for: .normal)
-        }
 
         // 快门外观
         shutterButton.backgroundColor = .white
@@ -2128,14 +2253,6 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
     }
     @objc private func tapAICompose() {
         toggleAI()
-    }
-    @objc private func tapBottomTab(_ sender: UIButton) {
-        switch sender.tag {
-        case 0: showHint("广场社区即将上线")
-        case 2: showHint("签到功能即将上线")
-        case 3: showHint("我的 · 设置与会员在完整版提供")
-        default: break
-        }
     }
     @objc private func tapZoom(_ sender: UIButton) {
         zoomIndex = sender.tag
