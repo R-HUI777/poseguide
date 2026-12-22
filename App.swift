@@ -6,6 +6,31 @@ import Vision
 import CoreMotion
 import CoreImage
 
+// MARK: - Bundle 图片加载：按 App 包内绝对路径直接读 JPEG，绕开资源名索引在真机失效导致黑框
+func loadBundledImage(_ name: String) -> UIImage? {
+    let base = (name as NSString).deletingPathExtension
+    var candidates: [String] = []
+    if let p = Bundle.main.path(forResource: base, ofType: "jpg") { candidates.append(p) }
+    candidates.append(Bundle.main.bundlePath + "/" + base + ".jpg")
+    candidates.append(Bundle.main.bundlePath + "/res/" + base + ".jpg")
+    if let p = Bundle.main.path(forResource: base, ofType: "jpg", inDirectory: "res") { candidates.append(p) }
+    for p in candidates where FileManager.default.fileExists(atPath: p) {
+        if let img = UIImage(contentsOfFile: p) { return img }
+    }
+    return UIImage(named: base) ?? UIImage(named: base + ".jpg")
+}
+
+struct BundledPhoto: View {
+    let name: String
+    @ViewBuilder var body: some View {
+        if let img = loadBundledImage(name) {
+            Image(uiImage: img).resizable()
+        } else {
+            Color.white.opacity(0.1)
+        }
+    }
+}
+
 // MARK: - 启动守卫：正常直接进相机；若上次进相机时崩溃，下次自动进诊断页显示原因
 /// 在相机真正稳定后清除"启动中"标记；崩溃则标记残留，下次据此进诊断页。
 final class LaunchGuard {
@@ -145,7 +170,7 @@ struct IntroView: View {
                 Spacer(minLength: 20)
                 // Logo + 标题
                 HStack(spacing: 10) {
-                    Image("app_logo").resizable().scaledToFit().frame(width: 46, height: 46)
+                    BundledPhoto(name: "app_logo").scaledToFit().frame(width: 46, height: 46)
                     Text("灵图智能相机").font(.system(size: 26, weight: .bold)).foregroundColor(Color(red: 0.12, green: 0.12, blue: 0.12))
                 }
                 Text("人像摄影师 Lumi · 风景摄影师 Vista").font(.subheadline).foregroundColor(Color(red: 0.35, green: 0.35, blue: 0.35))
@@ -155,7 +180,7 @@ struct IntroView: View {
                 VStack(spacing: 12) {
                     Button(action: { UserDefaults.standard.set(true, forKey: "jiongtu_intro_seen"); onStart(0) }) {
                         HStack(spacing: 12) {
-                            Image("intro_lumi").resizable().scaledToFill().frame(width: 76, height: 130).clipped().cornerRadius(12)
+                            BundledPhoto(name: "intro_lumi").scaledToFill().frame(width: 76, height: 130).clipped().cornerRadius(12)
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("人像构图引导").font(.headline).bold().foregroundColor(.black)
                                 Text("Lumi 人像摄影师").font(.caption).foregroundColor(.gray)
@@ -167,7 +192,7 @@ struct IntroView: View {
                     }
                     Button(action: { UserDefaults.standard.set(true, forKey: "jiongtu_intro_seen"); onStart(1) }) {
                         HStack(spacing: 12) {
-                            Image("intro_vista").resizable().scaledToFill().frame(width: 76, height: 130).clipped().cornerRadius(12)
+                            BundledPhoto(name: "intro_vista").scaledToFill().frame(width: 76, height: 130).clipped().cornerRadius(12)
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("风景构图推荐").font(.headline).bold().foregroundColor(.black)
                                 Text("Vista 风景摄影师").font(.caption).foregroundColor(.gray)
@@ -1088,7 +1113,7 @@ struct PoseSheetView: View {
                                     RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.1))
                                         .frame(height: 118)
                                         .overlay(
-                                            Image(item.photo).resizable().scaledToFill()
+                                            BundledPhoto(name: item.photo).scaledToFill()
                                                 .frame(height: 118).clipped().cornerRadius(8)
                                         )
                                     Text("适合").font(.caption2).bold().padding(.horizontal, 6).padding(.vertical, 2)
@@ -1106,7 +1131,7 @@ struct PoseSheetView: View {
                 if let p = picked {
                     // 选中姿势：左侧大图示例 + 右侧摆拍要点（炅图摄影师范例引导）
                     HStack(alignment: .top, spacing: 10) {
-                        Image(p.photo).resizable().scaledToFill()
+                        BundledPhoto(name: p.photo).scaledToFill()
                             .frame(width: 92, height: 122).clipped().cornerRadius(8)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(p.title).font(.subheadline).bold().foregroundColor(accent)
@@ -2250,7 +2275,7 @@ final class CameraViewController: UIViewController, AVCaptureVideoDataOutputSamp
         present(sheet, animated: true)
     }
     private func applyPoseRef(_ item: PoseItem) {
-        guard let img = UIImage(named: item.photo) else { return }
+        guard let img = loadBundledImage(item.photo) else { return }
         poseRefImg.image = img
         poseRefView.isHidden = false
         poseRefCloseBtn.isHidden = false
